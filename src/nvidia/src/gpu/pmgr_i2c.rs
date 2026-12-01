@@ -67,12 +67,16 @@ pub const fn port_reg(port: u32, off: u32) -> Option<u32> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
 pub enum I2cError {
     InvalidPort,
     BusError,
     NoAck,
     Timeout,
     BusBusy,
+    IdentityMismatch,
+    StaleConversion,
+    InvalidSample,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,11 +156,10 @@ pub fn i2c_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
     let ovr_reg = port_reg(port, OFF_OVERRIDE).ok_or(I2cError::InvalidPort)?;
 
     wait_idle(regs, cntl_reg, &mut delay_us)?;
-    // Clear PMU override bit (bit 2) so HW I2C controller owns the bus (`_nv036630rm`).
-    if let Ok(ovr) = regs.read32(ovr_reg) {
-        if (ovr & 0x04) != 0 {
-            let _ = regs.write32(ovr_reg, ovr & !0x04);
-        }
+    let override_state = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+    if is_bad_read(override_state) { return Err(I2cError::BusError); }
+    if override_state & (OVERRIDE_SIGNALS_ENABLE | OVERRIDE_PMU) != 0 {
+        return Err(I2cError::BusBusy);
     }
 
     let addr_val = (u32::from(addr_7bit) & ADDR_DAB_MASK) | (u32::from(reg) << ADDR_RAB_SHIFT);
@@ -183,6 +186,7 @@ pub fn i2c_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
     }
 
     let raw = regs.read32(data_reg).map_err(|_| I2cError::BusError)?;
+    if is_bad_read(raw) { return Err(I2cError::BusError); }
     let msb = (raw & 0xff) as u16;
     let lsb = ((raw >> 8) & 0xff) as u16;
     Ok((msb << 8) | lsb)
@@ -208,6 +212,35 @@ pub struct Ina3221Reading {
     pub die_id: u16,
     pub ch_mw: [u32; 3],
     pub total_mw: u32,
+}
+
+/// Compute the ROM's unity-weight TGP relation in mW from signed 40 µV and
+/// unsigned 8 mV codes and an 8.8 fixed-point resistance in milliohms.
+pub fn pg500_power(board: &super::pg500_rom::Board,
+    mut read: impl FnMut(u8,u8) -> Result<u16,I2cError>) -> Result<u32,(u8,u8,I2cError)> {
+    let mut total = 0i64;
+    for (i, monitor) in board.monitors.iter().enumerate() {
+        let addr=monitor.addr;
+        let mut reg=|r| read(addr,r).map_err(|e|(addr,r,e));
+        for (r,want) in [(INA3221_REG_MFG_ID,INA3221_MFG_ID_TI),(INA3221_REG_DIE_ID,INA3221_DIE_ID_3221)] {
+            if reg(r)? != want {return Err((addr,r,I2cError::IdentityMismatch));}
+        }
+        let mut ready = false;
+        for &(dev,lane) in &board.inputs {
+            if usize::from(dev)!=i {continue;}
+            if !ready {
+                if reg(0x0f)? & 1 == 0 {return Err((addr,0x0f,I2cError::StaleConversion));}
+                ready=true;
+            }
+            let shunt=*monitor.shunt_q8.get(usize::from(lane)).filter(|v|**v!=0)
+                .ok_or((addr,0,I2cError::InvalidSample))?;
+            let r=1+2*lane;
+            let shunt_code=i64::from((reg(r)? as i16)>>3);
+            let bus_code=i64::from(reg(r+1)?>>3);
+            total += shunt_code * 40 * bus_code * 8 * 256 / (1000*i64::from(shunt));
+        }
+    }
+    u32::try_from(total).map_err(|_|(0,0,I2cError::InvalidSample))
 }
 
 /// Standard-mode (~100 kHz) I2C bit-bang half-period delay (5 us).

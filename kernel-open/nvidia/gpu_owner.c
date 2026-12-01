@@ -77,6 +77,11 @@ void nv_rs_hbm_clock_failure(struct nv_rs_pci *pci, const char *reason)
     pr_err("nvidia_rs: GPU %08x HBM clock change: %s\n",
            nv_rs_pci_gpu_id(pci), reason);
 }
+void nv_rs_ina_failure(u32 id, u32 port, u32 addr, u32 reg, u32 error, u32 ctrl, u32 ovr)
+{
+    pr_warn_ratelimited("nvidia_rs: GPU %08x INA port=%u addr=0x%02x register=0x%02x error=%u control=%08x override=%08x\n",
+                        id, port, addr, reg, error, ctrl, ovr);
+}
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
 {
     pr_info("nvidia_rs: GV100 HBM2 clock unlocked: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us)\n",

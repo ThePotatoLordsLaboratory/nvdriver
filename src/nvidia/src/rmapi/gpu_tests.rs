@@ -1855,7 +1855,7 @@ fn nvml_complete_parity_controls() {
 
     // 6. Power limits (0x2080a618 / 0x2080a61d / 0x2080a61f) & draw (0x2080a613)
     let mut ppol = std::vec![0u8; 8620];
-    assert_eq!(nvml_ctrl::pmgr_pwr_policy_info(&mut ppol), status::OK);
+    assert_eq!(nvml_ctrl::pmgr_pwr_policy_info([150_000, 300_000, 300_000], &mut ppol), status::OK);
     assert_eq!(
         u32::from_le_bytes(ppol[0x3f0..0x3f4].try_into().unwrap()),
         150_000
@@ -1867,7 +1867,7 @@ fn nvml_complete_parity_controls() {
     let mut plim_client = [0u8; 12];
     plim_client[1] = 0xfd;
     assert_eq!(
-        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(&mut plim_client),
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get([150_000, 300_000, 300_000], &mut plim_client),
         status::OK
     );
     assert_eq!(
@@ -1876,11 +1876,11 @@ fn nvml_complete_parity_controls() {
     );
     let mut plim_short = [0u8; 8];
     assert_eq!(
-        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(&mut plim_short),
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get([150_000, 300_000, 300_000], &mut plim_short),
         status::INVALID_PARAM_STRUCT
     );
     let mut plim = [0u8; 8];
-    assert_eq!(nvml_ctrl::pmgr_pwr_policy_limit_get(&mut plim), status::OK);
+    assert_eq!(nvml_ctrl::pmgr_pwr_policy_limit_get([150_000, 300_000, 300_000], &mut plim), status::OK);
     assert_eq!(u32::from_le_bytes(plim[4..8].try_into().unwrap()), 300_000);
     let mut pstat = std::vec![0u8; 16916];
     assert_eq!(nvml_ctrl::pmgr_pwr_monitor_status(&mut pstat), status::OK);
@@ -1888,7 +1888,7 @@ fn nvml_complete_parity_controls() {
 
     // 7. Clocks (0x2080a0a7 / 0x2080a0a4) & Throttle (0x2080a081 / 0x2080a014)
     let mut pstates = std::vec![0u8; 14988];
-    assert_eq!(nvml_ctrl::perf_pstates_info(&mut pstates), status::OK);
+    assert_eq!(nvml_ctrl::perf_pstates_info(1530, &mut pstates), status::OK);
     assert_eq!(
         u32::from_le_bytes(pstates[0x5a8..0x5ac].try_into().unwrap()),
         1_530_000
@@ -1903,7 +1903,7 @@ fn nvml_complete_parity_controls() {
     );
 
     let mut vpstates = std::vec![0u8; 67396];
-    assert_eq!(nvml_ctrl::perf_vpstates_info(&mut vpstates), status::OK);
+    assert_eq!(nvml_ctrl::perf_vpstates_info(1530, &mut vpstates), status::OK);
     assert_eq!(
         u32::from_le_bytes(vpstates[0x58..0x5c].try_into().unwrap()),
         1290

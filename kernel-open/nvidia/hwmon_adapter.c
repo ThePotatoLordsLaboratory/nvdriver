@@ -27,6 +27,8 @@ struct nv_rs_hwmon_slot {
     struct device *hwmon_dev;
     atomic_t temp_mc;
     atomic_t power_uw;
+    atomic_t cap_mw;
+    unsigned long power_stamp;
     atomic_t volt_mv;
     atomic_t gpc_mhz;
     atomic_t mem_mhz;
@@ -96,11 +98,13 @@ static int nv_rs_hwmon_read(struct device *dev,
         return -EOPNOTSUPP;
     case hwmon_power:
         if (attr == hwmon_power_average) {
+            if (time_after(jiffies, READ_ONCE(slot->power_stamp) + 3 * HZ))
+                return -ENODATA;
             *val = (long)atomic_read(&slot->power_uw);
             return *val ? 0 : -ENODATA;
         }
         if (attr == hwmon_power_cap) {
-            *val = 300000000L;
+            *val = (long)atomic_read(&slot->cap_mw) * 1000;
             return 0;
         }
         return -EOPNOTSUPP;
@@ -209,6 +213,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     slot->pdev = pdev;
     atomic_set(&slot->temp_mc, 35000);
     atomic_set(&slot->power_uw, 0);
+    atomic_set(&slot->cap_mw, pdev->device == 0x1db4 ? 250000 : 300000);
     atomic_set(&slot->volt_mv, 800);
     atomic_set(&slot->gpc_mhz, 555);
     atomic_set(&slot->mem_mhz, 0);
@@ -258,6 +263,7 @@ void nv_rs_hwmon_unregister(struct pci_dev *pdev)
 void nv_rs_hwmon_update(u32 gpu_id,
                         u32 temp_c,
                         u32 power_mw,
+                        u32 cap_mw,
                         u32 volt_uv,
                         u32 gpc_mhz,
                         u32 mem_mhz,
@@ -269,6 +275,8 @@ void nv_rs_hwmon_update(u32 gpu_id,
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
             atomic_set(&slot->temp_mc, (int)(temp_c * 1000u));
+            WRITE_ONCE(slot->power_stamp, jiffies);
+            atomic_set(&slot->cap_mw, cap_mw);
             atomic_set(&slot->power_uw, (int)(power_mw * 1000u));
             atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
             atomic_set(&slot->gpc_mhz, (int)gpc_mhz);

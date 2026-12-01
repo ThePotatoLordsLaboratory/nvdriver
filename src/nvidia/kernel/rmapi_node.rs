@@ -719,6 +719,7 @@ pub(crate) unsafe fn update_live_telemetry(
     hw_util: Option<(u32, u32)>,
     hw_power_mw: Option<u32>,
     hw_volt_uv: Option<u32>,
+    limits_mw: Option<[u32;3]>,
 ) {
     extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -795,7 +796,8 @@ pub(crate) unsafe fn update_live_telemetry(
         f.live_gpu_util_pct = u;
     }
     // A utilization-derived estimate cannot certify board power during an overclock.
-    f.live_power_mw = hw_power_mw.filter(|mw| (10_000..=350_000).contains(mw)).unwrap_or(0);
+    f.live_power_mw = hw_power_mw.unwrap_or(0);
+    if let Some(limits) = limits_mw { f.power_limits_mw = limits; }
     #[cfg(not(test))]
     {
         extern "C" {
@@ -803,6 +805,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 gpu_id: u32,
                 temp_c: u32,
                 power_mw: u32,
+                cap_mw: u32,
                 volt_uv: u32,
                 gpc_mhz: u32,
                 mem_mhz: u32,
@@ -814,6 +817,7 @@ pub(crate) unsafe fn update_live_telemetry(
             gpu_id,
             f.temp_celsius.max(0) as u32,
             f.live_power_mw,
+            f.power_limits_mw[1],
             f.live_volt_uv,
             f.live_gpc_khz / 1000,
             f.live_mclk_khz / 1000,

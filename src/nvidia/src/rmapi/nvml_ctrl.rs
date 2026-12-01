@@ -208,6 +208,15 @@ pub fn gpu_oem_board_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// PG500 board identity when the optional InfoROM record is unavailable.
+pub fn pg500_oem_board_info(params: &mut [u8]) -> NvStatus {
+    if params.len() < 136 { return status::INVALID_PARAM_STRUCT; }
+    zero_slice(params);
+    for (dst,src) in params[4..].iter_mut().zip(b"Tesla V100-PCIE-16GB") { *dst=*src; }
+    for (dst,src) in params[0x47..].iter_mut().zip(b"900-2G500-0000-000") { *dst=*src; }
+    status::OK
+}
+
 /// 0x208001a4 `_nv057788rm` -> `_nv030456rm` (`NV2080_CTRL_CMD_GPU_GET_ID_INFO` /
 /// GPU part number, 16 bytes): `"1DB5-896-A1"`.
 #[inline(never)]
@@ -626,12 +635,12 @@ pub fn perf_clocks_throttle_reasons_counters(params: &mut [u8]) -> NvStatus {
 /// 0x2080a618 `_nv058593rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`, 8620 bytes):
 /// GV100-SXM2-32GB power policy info (Min=150W, Default=300W, Max=300W).
 #[inline(never)]
-pub fn pmgr_pwr_policy_info(params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_info(limits: [u32; 3], params: &mut [u8]) -> NvStatus {
     if params.len() < 8620 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
-    const WORDS: [(usize, u32); 59] = [
+    const WORDS: [(usize, u32); 56] = [
         (0x0000, 0x130),
         (0x0004, 0x8013),
         (0x0008, 0x8001),
@@ -670,9 +679,6 @@ pub fn pmgr_pwr_policy_info(params: &mut [u8]) -> NvStatus {
         (0x0214, 0x1),
         (0x03e8, 0x30),
         (0x03ec, 0x3),
-        (0x03f0, 0x249f0), // 150,000 mW (Min Power Limit)
-        (0x03f4, 0x493e0), // 300,000 mW (Default Power Limit)
-        (0x03f8, 0x493e0), // 300,000 mW (Max Power Limit)
         (0x03fc, 0xffff_ffff),
         (0x0400, 0xffff_ffff),
         (0x0404, 0xffff_ffff),
@@ -693,6 +699,9 @@ pub fn pmgr_pwr_policy_info(params: &mut [u8]) -> NvStatus {
         (0x217c, 0x7fff_ffff),
     ];
     apply_words(params, &WORDS);
+    put(params, 0x03f0, limits[0]);
+    put(params, 0x03f4, limits[1]);
+    put(params, 0x03f8, limits[2]);
     put(params, 0x1ce0, 0x1000_0000);
     put(params, 0x1d00, 0x100);
     put(params, 0x1d04, 0x1000_0000);
@@ -793,28 +802,28 @@ pub fn pmgr_pwr_monitor_status(params: &mut [u8]) -> NvStatus {
 /// 0x2080a61d `_nv058596rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`,
 /// 12 bytes): returns 300,000 mW (300.00 W) arbitrated input limit for the requested client.
 #[inline(never)]
-pub fn pmgr_pwr_policy_limit_arb_input_get(params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_limit_arb_input_get(limits: [u32; 3], params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put(params, 4, 0x493e0); // 300,000 mW
+    put(params, 4, limits[1]);
     status::OK
 }
 
 /// 0x2080a61f `_nv058598rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`,
 /// 8 bytes): returns 300,000 mW (300.00 W) limit.
 #[inline(never)]
-pub fn pmgr_pwr_policy_limit_get(params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_limit_get(limits: [u32; 3], params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put(params, 4, 0x493e0); // 300,000 mW
+    put(params, 4, limits[1]);
     status::OK
 }
 
 /// 0x2080a61a `_nv058592rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_CONTROL`, 4432 bytes).
 #[inline(never)]
-pub fn pmgr_pwr_policy_control(params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_control(limits: [u32; 3], params: &mut [u8]) -> NvStatus {
     if params.len() < 4432 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -823,19 +832,19 @@ pub fn pmgr_pwr_policy_control(params: &mut [u8]) -> NvStatus {
     put(params, 0x0c, 0xff);
     put(params, 0x10, if mask != 0 { mask } else { 0x10 });
     put(params, 0x204, 0x3);
-    put(params, 0x208, 0x493e0); // 300,000 mW
+    put(params, 0x208, limits[1]);
     status::OK
 }
 
 /// 0x2080a0a7 `_nv058503rm` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_INFO`, 14988 bytes):
 /// GV100-SXM2-32GB P0 clock ranges (Graphics max 1530 MHz, Memory 877 MHz, Video 1372 MHz).
 #[inline(never)]
-pub fn perf_pstates_info(params: &mut [u8]) -> NvStatus {
+pub fn perf_pstates_info(max_mhz: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 14988 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
-    const WORDS: [(usize, u32); 72] = [
+    const WORDS: [(usize, u32); 70] = [
         (0x000, 0x4),
         (0x004, 0x8),
         (0x008, 0x30),
@@ -847,8 +856,6 @@ pub fn perf_pstates_info(params: &mut [u8]) -> NvStatus {
         (0x59c, 0x5),
         (0x5a0, 0x2_0f58), // GPCCLK min 135 MHz
         (0x5a4, 0x2_0f58),
-        (0x5a8, 0x17_5890), // GPCCLK max 1530 MHz
-        (0x5ac, 0x17_5890),
         (0x5b0, 0x8_77f8),
         (0x5b4, 0x8_77f8),
         (0x5b8, 0x6),
@@ -910,17 +917,19 @@ pub fn perf_pstates_info(params: &mut [u8]) -> NvStatus {
         (0x698, 0x3),
     ];
     apply_words(params, &WORDS);
+    put(params, 0x5a8, max_mhz * 1000);
+    put(params, 0x5ac, max_mhz * 1000);
     status::OK
 }
 
 /// 0x2080a0a8 `_nv058504rm` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_STATUS`, 19724 bytes).
 #[inline(never)]
-pub fn perf_pstates_status(params: &mut [u8]) -> NvStatus {
+pub fn perf_pstates_status(max_mhz: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 19724 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
-    const WORDS: [(usize, u32); 67] = [
+    const WORDS: [(usize, u32); 65] = [
         (0x000, 0x4),
         (0x004, 0x8),
         (0x008, 0x30),
@@ -928,8 +937,6 @@ pub fn perf_pstates_status(params: &mut [u8]) -> NvStatus {
         (0x74c, 0x5),
         (0x750, 0x2_0f58),
         (0x754, 0x2_0f58),
-        (0x758, 0x17_5890), // 1530 MHz
-        (0x75c, 0x17_5890),
         (0x760, 0x8_77f8),
         (0x764, 0x8_77f8),
         (0x768, 0x6),
@@ -990,6 +997,8 @@ pub fn perf_pstates_status(params: &mut [u8]) -> NvStatus {
         (0x01c, 0x0),
     ];
     apply_words(params, &WORDS);
+    put(params, 0x758, max_mhz * 1000);
+    put(params, 0x75c, max_mhz * 1000);
     status::OK
 }
 
@@ -1083,12 +1092,12 @@ pub fn clk_domains_info(params: &mut [u8]) -> NvStatus {
 /// 0x2080a0a4 `_nv058555rm` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_INFO`, 67396 bytes):
 /// GV100-SXM2-32GB VPStates (Applications Clocks 1290/877 MHz, Boost 1530 MHz).
 #[inline(never)]
-pub fn perf_vpstates_info(params: &mut [u8]) -> NvStatus {
+pub fn perf_vpstates_info(max_mhz: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 67396 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
-    const WORDS: [(usize, u32); 34] = [
+    const WORDS: [(usize, u32); 28] = [
         (0x000, 0x3),
         (0x004, 0x3ff),
         (0x024, 0x30),
@@ -1110,9 +1119,6 @@ pub fn perf_vpstates_info(params: &mut [u8]) -> NvStatus {
         (0x068, 0x036d),
         // VPState 1: Boost (1530 MHz)
         (0x154, 0x303),
-        (0x158, 0x05fa_0000),
-        (0x15c, 0x05fa_05fa),
-        (0x160, 0x05fa),
         // VPState 2: Rated TDP copy (1290 MHz)
         (0x25c, 0x303),
         (0x260, 0x050a_0000),
@@ -1120,9 +1126,6 @@ pub fn perf_vpstates_info(params: &mut [u8]) -> NvStatus {
         (0x268, 0x050a),
         // VPState 3: Max Customer Boost (1530 MHz)
         (0x364, 0x303),
-        (0x368, 0x05fa_0000),
-        (0x36c, 0x05fa_05fa),
-        (0x370, 0x05fa),
         // VPState 4..9 markers
         (0x46c, 0x303),
         (0x574, 0x303),
@@ -1130,6 +1133,12 @@ pub fn perf_vpstates_info(params: &mut [u8]) -> NvStatus {
         (0x784, 0x303),
     ];
     apply_words(params, &WORDS);
+    put(params, 0x158, max_mhz << 16);
+    put(params, 0x15c, (max_mhz << 16) | max_mhz);
+    put(params, 0x160, max_mhz);
+    put(params, 0x368, max_mhz << 16);
+    put(params, 0x36c, (max_mhz << 16) | max_mhz);
+    put(params, 0x370, max_mhz);
     put(params, 0x88c, 0x303);
     put(params, 0x994, 0x303);
     status::OK
@@ -1137,7 +1146,7 @@ pub fn perf_vpstates_info(params: &mut [u8]) -> NvStatus {
 
 /// 0x2080a0a6 `_nv058554rm` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_CONTROL`, 34720 bytes).
 #[inline(never)]
-pub fn perf_vpstates_control(params: &mut [u8]) -> NvStatus {
+pub fn perf_vpstates_control(max_mhz: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 34720 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -1146,7 +1155,7 @@ pub fn perf_vpstates_control(params: &mut [u8]) -> NvStatus {
     put(params, 0x00, if default_flag != 0 { 0xff } else { 0x3 });
     put(params, 0x04, 0x3ff);
     put(params, 0x24, default_flag);
-    const WORDS: [(usize, u32); 20] = [
+    const WORDS: [(usize, u32); 16] = [
         // VPState 0: 1290 MHz / 877 MHz
         (0x028, 0x303),
         (0x02c, 0x050a_0000),
@@ -1155,16 +1164,12 @@ pub fn perf_vpstates_control(params: &mut [u8]) -> NvStatus {
         (0x038, 0x036d),
         // VPState 1: 1530 MHz
         (0x0b0, 0x303),
-        (0x0b4, 0x05fa_0000),
-        (0x0b8, 0x05fa),
         // VPState 2: 1290 MHz
         (0x138, 0x303),
         (0x13c, 0x050a_0000),
         (0x140, 0x050a),
         // VPState 3: 1530 MHz
         (0x1c0, 0x303),
-        (0x1c4, 0x05fa_0000),
-        (0x1c8, 0x05fa),
         (0x248, 0x303),
         (0x2d0, 0x303),
         (0x358, 0x303),
@@ -1173,6 +1178,10 @@ pub fn perf_vpstates_control(params: &mut [u8]) -> NvStatus {
         (0x4f0, 0x303),
     ];
     apply_words(params, &WORDS);
+    put(params, 0x0b4, max_mhz << 16);
+    put(params, 0x0b8, max_mhz);
+    put(params, 0x1c4, max_mhz << 16);
+    put(params, 0x1c8, max_mhz);
     status::OK
 }
 

@@ -14,6 +14,7 @@ void nv_rs_hwmon_unregister(struct pci_dev *pdev);
 void nv_rs_hwmon_update(u32 gpu_id,
                         u32 temp_c,
                         u32 power_mw,
+                        u32 cap_mw,
                         u32 volt_uv,
                         u32 gpc_mhz,
                         u32 mem_mhz,

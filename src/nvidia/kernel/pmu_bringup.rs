@@ -2527,9 +2527,16 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     (false, pmu_volt::BOOT_VOLT_UV)
                                 };
 
-                                // 3) Probe live hardware board power via GV100 PMGR HW I2C INA3221
-                                //    (scan active pull-up ports 0 & 2, 7-bit addrs 0x40..=0x43).
-                                let ina3221_loc = runtime_ina3221_init(io.registers);
+                                let pg500 = io.registers.read32(0x88000).ok() == Some(0x1db4_10de);
+                                let board = if pg500 { runtime_pg500_board(io.registers) } else { None };
+                                let legacy_sensor = if pg500 { None } else { runtime_ina3221_init(io.registers) };
+                                let sample_power = |regs: &mut LockedGpuRegisters| {
+                                    if pg500 {
+                                        board.as_ref().and_then(|b| runtime_pg500_power(regs,b))
+                                    } else {
+                                        legacy_sensor.and_then(|(port,addr)|runtime_ina3221_poll(regs,port,addr))
+                                    }
+                                };
                                 let target_gpc = if req_gpc > 172 && !volt_raised {
                                     172
                                 } else {
@@ -2600,8 +2607,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                 };
                                 request_hbm(io.registers, last_hbm_request, &mut live_mclk_khz);
-                                let init_power_mw = ina3221_loc
-                                    .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr));
+                                let init_power_mw = sample_power(io.registers);
                                 unsafe {
                                     crate::rmapi_node::update_live_telemetry(
                                         io.registers.pci_token(),
@@ -2609,6 +2615,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         None,
                                         init_power_mw,
                                         Some(live_volt_uv),
+                                        board.as_ref().map(|b|b.limits_mw),
                                     );
                                 }
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
@@ -2667,8 +2674,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         );
                                     }
                                     let hw_util = pmu_pmgr::sample_hw_idle_utilization(regs);
-                                    let hw_power_mw = ina3221_loc
-                                        .and_then(|(port, addr)| runtime_ina3221_poll(regs, port, addr));
+                                    let hw_power_mw = sample_power(regs);
                                     unsafe {
                                         crate::rmapi_node::update_live_telemetry(
                                             regs.pci_token(),
@@ -2676,6 +2682,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             hw_util,
                                             hw_power_mw,
                                             Some(live_volt_uv),
+                                        board.as_ref().map(|b|b.limits_mw),
                                         );
                                     }
                                 };
@@ -3258,6 +3265,38 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
     }
     io.parts.notes.note(NOTE_CLEANUP, *field!(io, cleanup));
     complete
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pg500_board(regs: &mut LockedGpuRegisters) -> Option<nv_rs_core::gpu::pg500_rom::Board> {
+    // Bound PROM reads to the board policy aperture, independent of firmware pointers.
+    const SIZE: usize = 256 * 1024;
+    let storage = Storage::zeroed(SIZE)?;
+    let data = unsafe {core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(),SIZE)};
+    for (i,chunk) in data.chunks_exact_mut(4).enumerate() {
+        let raw = regs.read32(0x300000 + i as u32 * 4).ok()?;
+        chunk.copy_from_slice(&raw.to_le_bytes());
+    }
+    nv_rs_core::gpu::pg500_rom::parse(data)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pg500_power(regs: &mut LockedGpuRegisters, board: &nv_rs_core::gpu::pg500_rom::Board) -> Option<u32> {
+    let port=u32::from(board.port);
+    let result=pmgr_i2c::pg500_power(board, |addr,reg| pmgr_i2c::i2c_read_reg16_be(
+        regs,port,addr,reg,|us|unsafe {nv_rs_os_busy_us(us)}));
+    match result {
+        Ok(mw)=>Some(mw),
+        Err((addr,reg,error))=>{
+            extern "C" {fn nv_rs_ina_failure(id:u32,port:u32,addr:u32,reg:u32,error:u32,ctrl:u32,ovr:u32);}
+            let snap=pmgr_i2c::snapshot_port(regs,port).ok();
+            unsafe {nv_rs_ina_failure(nv_rs_pci_gpu_id(regs.pci_token()),port,addr.into(),reg.into(),error as u32,
+                snap.map_or(u32::MAX,|s|s.cntl),snap.map_or(u32::MAX,|s|s.override_reg));}
+            None
+        }
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
