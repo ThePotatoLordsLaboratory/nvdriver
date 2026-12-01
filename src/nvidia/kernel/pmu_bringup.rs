@@ -85,6 +85,8 @@ extern "C" {
     fn nv_rs_v100_hbm_ndiv() -> u32;
     fn nv_rs_hbm_clock_failure(pci: *mut c_void, reason: *const core::ffi::c_char);
     fn nv_rs_hbm_clock_log(from_khz: u32, to_khz: u32, from_ndiv: u32, to_ndiv: u32, lock_us: u32);
+    fn nv_rs_pci_is_pg500(pci: *mut c_void) -> bool;
+    fn nv_rs_pg500_rom_unavailable(id: u32);
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
     fn nv_rs_v100_p0_volt_uv() -> u32;
     fn nv_rs_p0_boost_log(gpc_from_khz: u32, gpc_to_khz: u32, xbar_to_khz: u32);
@@ -2517,31 +2519,52 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 // 2) Optional RM_PMU_UNIT_VOLT (0x0e) Level-3 HS voltage scaling
                                 //    when `v100_p0_volt_uv` is explicitly requested. By default
                                 //    (0), keep the PMU untouched for clean detach and cap GPC
-                                //    NDIV to 172 (1290 MHz) so all 8 silicon bins stay 100% stable.
+                                //    NDIV to 172 (1290 MHz) on the boot rail.
+                                let pg500 = unsafe { nv_rs_pci_is_pg500(io.registers.pci_token()) };
+                                let board = if pg500 {
+                                    runtime_pg500_board(io.registers)
+                                } else {
+                                    None
+                                };
+                                if pg500 && board.is_none() {
+                                    unsafe {
+                                        nv_rs_pg500_rom_unavailable(nv_rs_pci_gpu_id(
+                                            io.registers.pci_token(),
+                                        ))
+                                    };
+                                }
                                 let req_gpc = unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16;
                                 let override_uv = unsafe { nv_rs_v100_p0_volt_uv() };
-                                let (volt_raised, live_volt_uv) = if override_uv != 0 {
-                                    let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
-                                    runtime_pmu_volt_init_and_scale(&mut io, req_volt_uv)
-                                } else {
-                                    (false, pmu_volt::BOOT_VOLT_UV)
-                                };
+                                let (volt_raised, live_volt_uv) =
+                                    if override_uv != 0 && (!pg500 || board.is_some()) {
+                                        let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
+                                        runtime_pmu_volt_init_and_scale(&mut io, req_volt_uv)
+                                    } else {
+                                        (false, pmu_volt::BOOT_VOLT_UV)
+                                    };
 
-                                let pg500 = io.registers.read32(0x88000).ok() == Some(0x1db4_10de);
-                                let board = if pg500 { runtime_pg500_board(io.registers) } else { None };
-                                let legacy_sensor = if pg500 { None } else { runtime_ina3221_init(io.registers) };
+                                let legacy_sensor = if pg500 {
+                                    None
+                                } else {
+                                    runtime_ina3221_init(io.registers)
+                                };
                                 let sample_power = |regs: &mut LockedGpuRegisters| {
                                     if pg500 {
-                                        board.as_ref().and_then(|b| runtime_pg500_power(regs,b))
+                                        board.as_ref().and_then(|b| runtime_pg500_power(regs, b))
                                     } else {
-                                        legacy_sensor.and_then(|(port,addr)|runtime_ina3221_poll(regs,port,addr))
+                                        legacy_sensor.and_then(|(port, addr)| {
+                                            runtime_ina3221_poll(regs, port, addr)
+                                        })
                                     }
                                 };
-                                let target_gpc = if req_gpc > 172 && !volt_raised {
+                                let gpc_ceiling = if !volt_raised {
                                     172
+                                } else if pg500 {
+                                    184
                                 } else {
-                                    req_gpc
+                                    u16::MAX
                                 };
+                                let target_gpc = req_gpc.min(gpc_ceiling);
                                 let mut p0_restore = {
                                     match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                         io.registers,
@@ -2622,11 +2645,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // Live sysfs clock tuning: re-apply GPC/HBM NDIV without module reload.
                                     let new_req_gpc =
                                         unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16;
-                                    let new_gpc = if new_req_gpc > 172 && !volt_raised {
-                                        172
-                                    } else {
-                                        new_req_gpc
-                                    };
+                                    let new_gpc = new_req_gpc.min(gpc_ceiling);
                                     if new_gpc == 0 && applied_gpc_ndiv != 0 {
                                         if let Some(saved) = p0_restore.take() {
                                             nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(regs, saved, |us| unsafe { nv_rs_os_busy_us(us) });
@@ -3270,11 +3289,13 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pg500_board(regs: &mut LockedGpuRegisters) -> Option<nv_rs_core::gpu::pg500_rom::Board> {
-    // Bound PROM reads to the board policy aperture, independent of firmware pointers.
-    const SIZE: usize = 256 * 1024;
-    let storage = Storage::zeroed(SIZE)?;
-    let data = unsafe {core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(),SIZE)};
-    for (i,chunk) in data.chunks_exact_mut(4).enumerate() {
+    let size = nv_rs_core::gpu::pg500_rom::physical_length(|byte| {
+        let word=regs.read32(0x300000+(byte as u32 & !3)).ok()?;
+        Some((word >> (8*(byte%4))) as u8)
+    })?;
+    let storage=Storage::zeroed(size)?;
+    let data=unsafe { core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(),size) };
+    for (i, chunk) in data.chunks_exact_mut(4).enumerate() {
         let raw = regs.read32(0x300000 + i as u32 * 4).ok()?;
         chunk.copy_from_slice(&raw.to_le_bytes());
     }
@@ -3283,17 +3304,47 @@ fn runtime_pg500_board(regs: &mut LockedGpuRegisters) -> Option<nv_rs_core::gpu:
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_pg500_power(regs: &mut LockedGpuRegisters, board: &nv_rs_core::gpu::pg500_rom::Board) -> Option<u32> {
-    let port=u32::from(board.port);
-    let result=pmgr_i2c::pg500_power(board, |addr,reg| pmgr_i2c::i2c_read_reg16_be(
-        regs,port,addr,reg,|us|unsafe {nv_rs_os_busy_us(us)}));
+fn runtime_pg500_power(
+    regs: &mut LockedGpuRegisters,
+    board: &nv_rs_core::gpu::pg500_rom::Board,
+) -> Option<u32> {
+    let port = u32::from(board.port);
+    let mut stage = pmgr_i2c::ProbeStage::Conversion;
+    let result = pmgr_i2c::pg500_power(board, |addr, reg| {
+        pmgr_i2c::pg500_read_reg(regs, port, addr, reg, |us| unsafe { nv_rs_os_busy_us(us) })
+            .map_err(|(s, e)| {
+                stage = s;
+                e
+            })
+    });
     match result {
-        Ok(mw)=>Some(mw),
-        Err((addr,reg,error))=>{
-            extern "C" {fn nv_rs_ina_failure(id:u32,port:u32,addr:u32,reg:u32,error:u32,ctrl:u32,ovr:u32);}
-            let snap=pmgr_i2c::snapshot_port(regs,port).ok();
-            unsafe {nv_rs_ina_failure(nv_rs_pci_gpu_id(regs.pci_token()),port,addr.into(),reg.into(),error as u32,
-                snap.map_or(u32::MAX,|s|s.cntl),snap.map_or(u32::MAX,|s|s.override_reg));}
+        Ok(mw) => Some(mw),
+        Err((addr, reg, error)) => {
+            extern "C" {
+                fn nv_rs_ina_failure(
+                    id: u32,
+                    port: u32,
+                    addr: u32,
+                    reg: u32,
+                    stage: u32,
+                    error: u32,
+                    ctrl: u32,
+                    ovr: u32,
+                );
+            }
+            let snap = pmgr_i2c::snapshot_port(regs, port).ok();
+            unsafe {
+                nv_rs_ina_failure(
+                    nv_rs_pci_gpu_id(regs.pci_token()),
+                    port,
+                    addr.into(),
+                    reg.into(),
+                    stage as u32,
+                    error as u32,
+                    snap.map_or(u32::MAX, |s| s.cntl),
+                    snap.map_or(u32::MAX, |s| s.override_reg),
+                );
+            }
             None
         }
     }

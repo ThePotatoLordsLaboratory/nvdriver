@@ -1682,6 +1682,46 @@ fn nvml_client_escapes_and_rm_controls() {
 }
 
 #[test]
+fn pg500_identity_clock_and_limits_are_independent_of_sxm2() {
+    use super::nvml_ctrl;
+    let pcie = GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0);
+    let sxm = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0);
+    assert_eq!(pcie.power_limits_mw, [100_000, 250_000, 250_000]);
+    assert_eq!(sxm.power_limits_mw, [150_000, 300_000, 300_000]);
+    let mut board = [0; 136];
+    assert_eq!(nvml_ctrl::pg500_oem_board_info(&mut board), status::OK);
+    assert_eq!(&board[0x47..0x5a], b"900-2G500-0000-000\0");
+    let mut pstat = std::vec![0;16916];
+    assert_eq!(
+        nvml_ctrl::pg500_power_monitor_status(0, &mut pstat),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        nvml_ctrl::pg500_power_monitor_status(36_000, &mut pstat),
+        status::OK
+    );
+    assert_eq!(
+        (
+            word(&pstat, 4),
+            word(&pstat, 8),
+            word(&pstat, 0x10),
+            word(&pstat, 0x24)
+        ),
+        (1, 36_000, 36_000, 36_000)
+    );
+    assert!(pstat[0x28..].iter().all(|v| *v == 0));
+    for (facts, mhz, cap) in [(pcie, 1380, 250000), (sxm, 1530, 300000)] {
+        let mut limit = [0; 8];
+        assert_eq!(
+            nvml_ctrl::pmgr_pwr_policy_limit_get(facts.power_limits_mw, &mut limit),
+            status::OK
+        );
+        assert_eq!(word(&limit, 4), cap);
+        assert_eq!(facts.max_graphics_mhz(), mhz);
+    }
+}
+
+#[test]
 fn nvml_complete_parity_controls() {
     use super::nvml_ctrl;
     use super::server::Control;
@@ -1855,7 +1895,10 @@ fn nvml_complete_parity_controls() {
 
     // 6. Power limits (0x2080a618 / 0x2080a61d / 0x2080a61f) & draw (0x2080a613)
     let mut ppol = std::vec![0u8; 8620];
-    assert_eq!(nvml_ctrl::pmgr_pwr_policy_info([150_000, 300_000, 300_000], &mut ppol), status::OK);
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_info([150_000, 300_000, 300_000], &mut ppol),
+        status::OK
+    );
     assert_eq!(
         u32::from_le_bytes(ppol[0x3f0..0x3f4].try_into().unwrap()),
         150_000
@@ -1867,7 +1910,10 @@ fn nvml_complete_parity_controls() {
     let mut plim_client = [0u8; 12];
     plim_client[1] = 0xfd;
     assert_eq!(
-        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get([150_000, 300_000, 300_000], &mut plim_client),
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(
+            [150_000, 300_000, 300_000],
+            &mut plim_client
+        ),
         status::OK
     );
     assert_eq!(
@@ -1876,11 +1922,17 @@ fn nvml_complete_parity_controls() {
     );
     let mut plim_short = [0u8; 8];
     assert_eq!(
-        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get([150_000, 300_000, 300_000], &mut plim_short),
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(
+            [150_000, 300_000, 300_000],
+            &mut plim_short
+        ),
         status::INVALID_PARAM_STRUCT
     );
     let mut plim = [0u8; 8];
-    assert_eq!(nvml_ctrl::pmgr_pwr_policy_limit_get([150_000, 300_000, 300_000], &mut plim), status::OK);
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_get([150_000, 300_000, 300_000], &mut plim),
+        status::OK
+    );
     assert_eq!(u32::from_le_bytes(plim[4..8].try_into().unwrap()), 300_000);
     let mut pstat = std::vec![0u8; 16916];
     assert_eq!(nvml_ctrl::pmgr_pwr_monitor_status(&mut pstat), status::OK);
@@ -1903,7 +1955,10 @@ fn nvml_complete_parity_controls() {
     );
 
     let mut vpstates = std::vec![0u8; 67396];
-    assert_eq!(nvml_ctrl::perf_vpstates_info(1530, &mut vpstates), status::OK);
+    assert_eq!(
+        nvml_ctrl::perf_vpstates_info(1530, &mut vpstates),
+        status::OK
+    );
     assert_eq!(
         u32::from_le_bytes(vpstates[0x58..0x5c].try_into().unwrap()),
         1290

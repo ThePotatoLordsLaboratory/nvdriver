@@ -210,10 +210,16 @@ pub fn gpu_oem_board_info(params: &mut [u8]) -> NvStatus {
 
 /// PG500 board identity when the optional InfoROM record is unavailable.
 pub fn pg500_oem_board_info(params: &mut [u8]) -> NvStatus {
-    if params.len() < 136 { return status::INVALID_PARAM_STRUCT; }
+    if params.len() < 136 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     zero_slice(params);
-    for (dst,src) in params[4..].iter_mut().zip(b"Tesla V100-PCIE-16GB") { *dst=*src; }
-    for (dst,src) in params[0x47..].iter_mut().zip(b"900-2G500-0000-000") { *dst=*src; }
+    for (dst, src) in params[4..].iter_mut().zip(b"Tesla V100-PCIE-16GB") {
+        *dst = *src;
+    }
+    for (dst, src) in params[0x47..].iter_mut().zip(b"900-2G500-0000-000") {
+        *dst = *src;
+    }
     status::OK
 }
 
@@ -790,6 +796,46 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
     put(params, 0x008, power_mw);
     put(params, 0x010, power_mw);
     put(params, 0x024, power_mw);
+    status::OK
+}
+
+/// Channel zero is the board's total-GPU-power relation. Other board
+/// channels have no independently published value in this driver.
+pub fn pg500_power_monitor_info(params: &mut [u8]) -> NvStatus {
+    if params.len() < 11680 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    put(params, 0, 1);
+    put(params, 8, 1);
+    put(params, 12, 1);
+    put(params, 0x10, 0xffff_ff00);
+    put(params, 0x14, 0x00ff_ffff);
+    put(params, 0x1c, 0xf502);
+    put(params, 0x28, 0x1000);
+    put(params, 0x34, 0x1000);
+    status::OK
+}
+
+/// PG500 exposes the board's TGP sum on logical channel zero. Other rails
+/// and unrelated voltage, current and timestamp fields have no live source.
+pub fn pg500_power_monitor_status(power_mw: u32, params: &mut [u8]) -> NvStatus {
+    if params.len() < 16916 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if power_mw == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let requested = get(params, 4);
+    if requested != 0 && requested & 1 == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    zero_slice(params);
+    put(params, 4, 1);
+    put(params, 8, power_mw);
+    put(params, 0xc, 0x101);
+    put(params, 0x10, power_mw);
+    put(params, 0x24, power_mw);
     status::OK
 }
 

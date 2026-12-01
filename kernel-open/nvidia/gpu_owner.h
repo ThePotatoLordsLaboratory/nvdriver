@@ -45,5 +45,8 @@ void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4);
 void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6);
 void nv_rs_hbm_clock_failure(struct nv_rs_pci *pci, const char *reason);
+bool nv_rs_pci_is_pg500(struct nv_rs_pci *pci);
+void nv_rs_pg500_rom_unavailable(u32 id);
+void nv_rs_ina_failure(u32 id, u32 port, u32 addr, u32 reg, u32 stage, u32 error, u32 ctrl, u32 ovr);
 u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci);
 #endif

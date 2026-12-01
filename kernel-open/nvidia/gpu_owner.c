@@ -77,10 +77,24 @@ void nv_rs_hbm_clock_failure(struct nv_rs_pci *pci, const char *reason)
     pr_err("nvidia_rs: GPU %08x HBM clock change: %s\n",
            nv_rs_pci_gpu_id(pci), reason);
 }
-void nv_rs_ina_failure(u32 id, u32 port, u32 addr, u32 reg, u32 error, u32 ctrl, u32 ovr)
+bool nv_rs_pci_is_pg500(struct nv_rs_pci *pci)
 {
-    pr_warn_ratelimited("nvidia_rs: GPU %08x INA port=%u addr=0x%02x register=0x%02x error=%u control=%08x override=%08x\n",
-                        id, port, addr, reg, error, ctrl, ovr);
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    return dev && to_pci_dev(dev)->vendor == PCI_VENDOR_ID_NVIDIA &&
+           to_pci_dev(dev)->device == 0x1db4;
+}
+
+void nv_rs_pg500_rom_unavailable(u32 id)
+{
+    pr_warn("nvidia_rs: GPU %08x PG500 board policy unavailable, sensor power disabled\n", id);
+}
+
+void nv_rs_ina_failure(u32 id, u32 port, u32 addr, u32 reg, u32 stage, u32 error, u32 ctrl, u32 ovr)
+{
+    static const char *const stages[] = { "validate", "idle", "acquire", "start", "address-write",
+        "register", "restart", "address-read", "data-high", "data-low", "stop", "release", "sample" };
+    pr_warn_ratelimited("nvidia_rs: GPU %08x INA port=%u addr=0x%02x register=0x%02x stage=%s error=%u control=%08x override=%08x\n",
+                        id, port, addr, reg, stage < ARRAY_SIZE(stages) ? stages[stage] : "unknown", error, ctrl, ovr);
 }
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
 {
@@ -89,9 +103,9 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
 }
-static unsigned int v100_p0_gpc_ndiv = 190;
+static unsigned int v100_p0_gpc_ndiv = 0;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default request 190, capped at 172=1290MHz on boot voltage; 0=restore boot clocks)");
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 0=boot clocks, writing 0 restores boot clocks; boot-voltage ceiling 172=1290MHz)");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);

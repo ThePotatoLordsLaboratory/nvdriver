@@ -2645,8 +2645,12 @@ impl Default for GpuProps {
 }
 
 impl GpuFacts {
-    fn max_graphics_mhz(&self) -> u32 {
-        if self.pci_device_id == 0x1db4_10de { 1380 } else { 1530 }
+    pub(super) fn max_graphics_mhz(&self) -> u32 {
+        if self.pci_device_id == 0x1db4_10de {
+            1380
+        } else {
+            1530
+        }
     }
 
     pub const fn new(boot0: u32, device_id: u32, subsystem_id: u32, revision: u8) -> Self {
@@ -2678,8 +2682,12 @@ impl GpuFacts {
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_mclk_khz: 0,           // unavailable until verified on this card
-            power_limits_mw: if device_id == 0x1db4_10de { [100_000, 250_000, 250_000] } else { [150_000, 300_000, 300_000] },
-            live_power_mw: 0,           // unavailable until the first hardware reading
+            power_limits_mw: if device_id == 0x1db4_10de {
+                [100_000, 250_000, 250_000]
+            } else {
+                [150_000, 300_000, 300_000]
+            },
+            live_power_mw: 0, // unavailable until the first hardware reading
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
@@ -5442,7 +5450,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_DEVICE_GET_INFO => crate::rmapi::nvml_ctrl::thermal_device_info(params),
             CMD_THERMAL_CHANNEL_GET_INFO => crate::rmapi::nvml_ctrl::thermal_channel_info(params),
             CMD_THERMAL_CHANNEL_GET_STATUS => {
-                if gpu.pci_device_id == 0x1db4_10de && params.len() >= 8 && u32::from_le_bytes([params[4],params[5],params[6],params[7]]) & !1 != 0 {
+                if gpu.pci_device_id == 0x1db4_10de
+                    && params.len() >= 8
+                    && u32::from_le_bytes([params[4], params[5], params[6], params[7]]) & !1 != 0
+                {
                     return status::NOT_SUPPORTED;
                 }
                 crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
@@ -5457,20 +5468,46 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(params)
             }
-            CMD_PERF_VPSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_vpstates_info(gpu.max_graphics_mhz(), params),
-            CMD_PERF_VPSTATES_GET_CONTROL => crate::rmapi::nvml_ctrl::perf_vpstates_control(gpu.max_graphics_mhz(), params),
-            CMD_PERF_PSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_pstates_info(gpu.max_graphics_mhz(), params),
-            CMD_PERF_PSTATES_GET_STATUS => crate::rmapi::nvml_ctrl::perf_pstates_status(gpu.max_graphics_mhz(), params),
+            CMD_PERF_VPSTATES_GET_INFO => {
+                crate::rmapi::nvml_ctrl::perf_vpstates_info(gpu.max_graphics_mhz(), params)
+            }
+            CMD_PERF_VPSTATES_GET_CONTROL => {
+                crate::rmapi::nvml_ctrl::perf_vpstates_control(gpu.max_graphics_mhz(), params)
+            }
+            CMD_PERF_PSTATES_GET_INFO => {
+                crate::rmapi::nvml_ctrl::perf_pstates_info(gpu.max_graphics_mhz(), params)
+            }
+            CMD_PERF_PSTATES_GET_STATUS => {
+                crate::rmapi::nvml_ctrl::perf_pstates_status(gpu.max_graphics_mhz(), params)
+            }
+            CMD_PMGR_PWR_MONITOR_GET_INFO if gpu.pci_device_id == 0x1db4_10de => {
+                crate::rmapi::nvml_ctrl::pg500_power_monitor_info(params)
+            }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
+                if gpu.pci_device_id == 0x1db4_10de {
+                    crate::rmapi::nvml_ctrl::pg500_power_monitor_status(
+                        gpu.live_power_mw,
+                        params,
+                    )
+                } else {
+                    crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(
+                        gpu.live_power_mw,
+                        params,
+                    )
+                }
             }
-            CMD_PMGR_PWR_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info(gpu.power_limits_mw, params),
+            CMD_PMGR_PWR_POLICY_GET_INFO => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info(gpu.power_limits_mw, params)
+            }
             CMD_PMGR_PWR_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control(gpu.power_limits_mw, params)
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(gpu.power_limits_mw, params)
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(
+                    gpu.power_limits_mw,
+                    params,
+                )
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get(gpu.power_limits_mw, params)

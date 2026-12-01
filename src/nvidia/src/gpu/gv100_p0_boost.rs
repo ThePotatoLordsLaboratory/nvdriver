@@ -103,6 +103,9 @@ const NAFLLS: [u32; 4] = [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC];
 
 fn write_nafll_ndiv<R: RegisterIo>(regs: &mut R, base: u32, ndiv: u16) {
     let cur = rd(regs, base + NAFLL_OFF_SW_FREQ_REQ);
+    if is_bus_error(cur) {
+        return;
+    }
     let next = (cur & !(NAFLL_NDIV_MASK | NAFLL_SW_OVERRIDE_NDIV))
         | (((ndiv as u32) & 0x1ff) << 4)
         | NAFLL_SW_OVERRIDE_NDIV;
@@ -211,12 +214,17 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         tier: ThermalTier::Full,
     };
 
-    // Step 2: Set derived SYS/HUB LDIV to div-2.0 before raising fabric clocks.
+    // Set derived SYS/HUB LDIV to div-2.0 before raising fabric clocks.
     wr(regs, LDIV_0, P0_LDIV_VAL);
     wr(regs, LDIV_1, P0_LDIV_VAL);
 
-    // Step 3: Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to P0 targets.
-    let targets = [P0_XBAR_NDIV.min(target_gpc_ndiv), P0_NVD_NDIV.min(target_gpc_ndiv), P0_SYS_NDIV.min(target_gpc_ndiv), target_gpc_ndiv];
+    // Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to P0 targets.
+    let targets = [
+        P0_XBAR_NDIV.min(target_gpc_ndiv),
+        P0_NVD_NDIV.min(target_gpc_ndiv),
+        P0_SYS_NDIV.min(target_gpc_ndiv),
+        target_gpc_ndiv,
+    ];
     ramp_naflls(regs, orig_ndiv, targets, &mut delay_us);
 
     P0BoostStatus::Boosted {
@@ -307,7 +315,7 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         i += 1;
     }
 
-    // Lower clocks FIRST before lowering voltage.
+    // Ramp back before restoring the original software override fields.
     ramp_naflls(regs, cur, saved.orig_ndiv, &mut delay_us);
     for (base, req) in NAFLLS.iter().zip(saved.orig_req) {
         wr(regs, base + NAFLL_OFF_SW_FREQ_REQ, req);
@@ -427,6 +435,26 @@ mod tests {
             (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
             74
         );
+    }
+
+    #[test]
+    fn boot_rail_ceiling_applies_to_fabric_and_restores_every_override_bit() {
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        for (i, base) in NAFLLS.iter().enumerate() {
+            gpu.regs.insert(
+                base + NAFLL_OFF_SW_FREQ_REQ,
+                0x3020_04a0 | ((i as u32) << 2),
+            );
+        }
+        let original = gpu.regs.clone();
+        let P0BoostStatus::Boosted { saved, .. } = boost_gv100_p0(&mut gpu, 172, |_| {}) else {
+            panic!()
+        };
+        for base in NAFLLS {
+            assert_eq!((gpu.regs[&(base + NAFLL_OFF_SW_FREQ_REQ)] >> 4) & 511, 172);
+        }
+        restore_gv100_p0(&mut gpu, saved, |_| {});
+        assert_eq!(gpu.regs, original);
     }
 
     #[test]
