@@ -2620,12 +2620,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     } else {
                                         new_req_gpc
                                     };
-                                    if new_gpc != applied_gpc_ndiv && new_gpc > 0 {
+                                    if new_gpc == 0 && applied_gpc_ndiv != 0 {
+                                        if let Some(saved) = p0_restore.take() {
+                                            nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(regs, saved, |us| unsafe { nv_rs_os_busy_us(us) });
+                                        }
+                                        applied_gpc_ndiv = 0;
+                                    } else if new_gpc != applied_gpc_ndiv {
                                         if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
                                             gpc_from_khz,
                                             gpc_to_khz,
                                             xbar_to_khz,
-                                            ..
+                                            saved,
                                         } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                             regs,
                                             new_gpc,
@@ -2635,6 +2640,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             if let Some(ref mut st) = p0_restore {
                                                 st.max_gpc_ndiv = new_gpc;
                                                 st.cur_gpc_ndiv = new_gpc;
+                                                st.tier = saved.tier;
+                                            } else {
+                                                p0_restore = Some(saved);
                                             }
                                             unsafe {
                                                 nv_rs_p0_boost_log(
