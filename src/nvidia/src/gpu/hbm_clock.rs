@@ -1,7 +1,7 @@
 //! Live GV100 (Tesla V100) HBM2 memory-clock unlocker.
 //!
 //! Raises GV100 HBM2 memory clock from NVIDIA's driver-locked 877.5 MHz (`NDIV = 65`)
-//! to 1053.0 MHz (`NDIV = 78`, +20% bandwidth, default) or 1080.0 MHz (`NDIV = 80`, +23%)
+//! to 1053.0 MHz (`NDIV = 78`, +20% bandwidth, opt-in) or 1080.0 MHz (`NDIV = 80`, +23%)
 //! via a single write to the write-only multicast HBM PLL coefficient register `0x98BC98`,
 //! with full `PMC_BOOT_0` canary, PRI-ring read-guard, 16-partition lock polling, readback
 //! verification, and automatic rollback on failure.
@@ -38,7 +38,7 @@ pub const STOCK_MDIV: u8 = 2;
 pub const STOCK_PLDIV: u8 = 1;
 /// Lowest stock NDIV (V100-FHHL: 810.0 MHz).
 pub const MIN_STOCK_NDIV: u8 = 60;
-/// Default daily target NDIV (`78` = 1053.0 MHz, +20% bandwidth over 877.5 MHz).
+/// Example opt-in target NDIV (`78` = 1053.0 MHz, +20% bandwidth over 877.5 MHz).
 pub const DEFAULT_TARGET_NDIV: u8 = 78;
 /// Sprint target NDIV (`80` = 1080.0 MHz, +23% bandwidth).
 pub const SPRINT_TARGET_NDIV: u8 = 80;
@@ -225,7 +225,7 @@ fn program_coeff(
     None
 }
 
-/// Attempts to raise a GV100 card's HBM2 clock to `target_ndiv` (default `78` = 1053 MHz).
+/// Attempts to raise a GV100 card's HBM2 clock to a nonzero `target_ndiv` (e.g. 78 = 1053 MHz).
 ///
 /// - Returns `Skipped` if `target_ndiv == 0` or the card is not a GV100.
 /// - Clamps `target_ndiv` to `MAX_SAFE_NDIV` (`82` = 1107 MHz).
@@ -264,9 +264,23 @@ pub fn unlock_gv100_hbm(
 pub struct HbmSession {
     original: Option<HbmCoeff>,
     unknown: bool,
+    inhibited: bool,
 }
 
 impl HbmSession {
+    pub fn inhibit(&mut self) {
+        self.inhibited = true;
+    }
+    pub fn inhibited(&self) -> bool {
+        self.inhibited
+    }
+    pub fn raised(&self) -> bool {
+        self.original.is_some()
+    }
+    pub fn unknown(&self) -> bool {
+        self.unknown
+    }
+
     pub fn request(
         &mut self,
         io: &mut impl RegisterIo,
@@ -284,6 +298,9 @@ impl HbmSession {
                     HbmUnlockStatus::ClockUnknown
                 };
             }
+            return HbmUnlockStatus::Skipped;
+        }
+        if self.inhibited {
             return HbmUnlockStatus::Skipped;
         }
         let outcome = unlock_gv100_hbm(io, target, delay);
@@ -337,6 +354,9 @@ mod tests {
         writes: usize,
         read_forbidden: bool,
         dropped_writes: usize,
+        ecc_words: [u32; 3],
+        ecc_reads: usize,
+        ecc_topology: [u32;3],
     }
 
     impl MockGv100 {
@@ -349,6 +369,9 @@ mod tests {
                 writes: 0,
                 read_forbidden: false,
                 dropped_writes: 0,
+                ecc_words: [0; 3],
+                ecc_reads: 0,
+                ecc_topology:[16,0,0x111],
             }
         }
     }
@@ -362,7 +385,24 @@ mod tests {
             if offset == PMC_BOOT_0 {
                 return Ok(self.boot0);
             }
+            match offset {
+                0x2243c => return Ok(self.ecc_topology[0]),
+                0x21c14 => return Ok(self.ecc_topology[1]),
+                0x9a050c => return Ok(self.ecc_topology[2]),
+                _ => {}
+            }
             for i in 0..FBPA_COUNT {
+                let base = 0x900000 + i as u32 * 0x4000;
+                for (j, reg) in [0x478, 0x480, 0x488].iter().enumerate() {
+                    if offset == base + reg || offset == base + reg + 4 {
+                        self.ecc_reads += 1;
+                        return Ok(if i == 6 && offset == base + reg {
+                            self.ecc_words[j]
+                        } else {
+                            0
+                        });
+                    }
+                }
                 if offset == fbpa_cfg(i) {
                     return Ok(self.cfg[i]);
                 }
@@ -385,6 +425,162 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    use crate::gpu::gv100_ecc::{Fault, Gv100FbpaEccCollector};
+    use crate::rmapi::{
+        gpu::{CMD_ECC_GET_DETAILED_ERROR_COUNTS, CMD_FB_ECC_GET_ERRORS},
+        status,
+    };
+
+    #[test]
+    fn ecc_snapshot_and_double_bit_replays_restore_and_report_exact_lane() {
+        for (words, sec, ded, quarantine) in [([2, 137, 0], 137, 0, false), ([4, 0, 1], 0, 1, true)]
+        {
+            let mut gpu = MockGv100::new(65);
+            let mut hbm = HbmSession::default();
+            let mut ecc = Gv100FbpaEccCollector::default();
+            ecc.sweep(&mut gpu, &mut hbm, |_| {}, |_, _, _| panic!());
+            assert!(ecc.sample.valid);
+            hbm.request(&mut gpu, 82, |_| {});
+            assert_eq!(HbmCoeff(gpu.coeff[0]).khz(), 1_107_000);
+            gpu.ecc_words = words;
+            let expected = Fault {
+                fbpa: 6,
+                sub: 0,
+                status: words[0],
+                sec_delta: sec,
+                ded_delta: ded,
+            };
+            let mut logs = 0;
+            ecc.sweep(
+                &mut gpu,
+                &mut hbm,
+                |_| {},
+                |f, s, d| {
+                    logs += 1;
+                    assert_eq!((f, s, d), (expected, u64::from(sec), u64::from(ded)));
+                },
+            );
+            assert_eq!(logs, 1);
+            assert_eq!(gpu.ecc_reads, 2 * 96);
+            assert_eq!(gpu.coeff, [0x0001_4102; FBPA_COUNT]);
+            assert_eq!(gpu.writes, 2);
+            assert_eq!(hbm.request(&mut gpu, 74, |_| {}), HbmUnlockStatus::Skipped);
+            ecc.sweep(
+                &mut gpu,
+                &mut hbm,
+                |_| {},
+                |_, _, _| panic!("duplicate fault"),
+            );
+            let s = &ecc.sample;
+            assert_eq!(
+                (s.valid, s.fault_latched, s.quarantined),
+                (true, true, quarantine)
+            );
+            assert_eq!(s.last_fault, expected);
+            assert_eq!(
+                s.sysfs_fields(4),
+                Some([6, 0, words[0].into(), sec.into(), ded.into()])
+            );
+            for (i, value) in [u64::from(sec), u64::from(ded), 1, u64::from(quarantine)]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(s.sysfs_fields(i as u32).unwrap()[0], value);
+            }
+            let mut detailed = [0; 56];
+            detailed[0] = 9;
+            detailed[4] = 6;
+            assert_eq!(
+                s.rm_control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut detailed),
+                status::OK
+            );
+            let count = |b: &[u8], pos| u64::from_le_bytes(b[pos..pos + 8].try_into().unwrap());
+            assert_eq!(
+                (detailed[16], count(&detailed, 24), count(&detailed, 40)),
+                (1, sec.into(), ded.into())
+            );
+            let mut fb = [0; 1552];
+            assert_eq!(s.rm_control(CMD_FB_ECC_GET_ERRORS, &mut fb), status::OK);
+            assert_eq!((fb[0], fb[4], fb[8]), (0, 2, 16));
+            assert_eq!(
+                (count(&fb, 0x50 + 6 * 96), count(&fb, 0x58 + 6 * 96)),
+                (ded.into(), sec.into())
+            );
+            assert_eq!(gpu.writes, 2);
+        }
+    }
+
+    #[test]
+    fn ecc_requires_exact_chip_topology_and_enabled_control_before_fbpa_reads() {
+        for (chip,topology) in [
+            (0xffff_ffff,[16,0,1]),(0x1620_00a1,[16,0,1]),
+            (BOOT0_GV100,[15,0,1]),(BOOT0_GV100,[16,1,1]),
+            (BOOT0_GV100,[16,0,0]),(BOOT0_GV100,[16,0,0xbadf5041]),
+        ] {
+            let mut gpu=MockGv100::new(65);
+            gpu.boot0=chip;
+            gpu.ecc_topology=topology;
+            let mut ecc=Gv100FbpaEccCollector::default();
+            ecc.sweep(&mut gpu,&mut HbmSession::default(),|_|{},|_,_,_|panic!());
+            assert_eq!(gpu.ecc_reads,0);
+            assert!(!ecc.sample.valid);
+            assert_eq!(gpu.writes,0);
+        }
+    }
+
+    #[test]
+    fn ecc_bus_error_revokes_raise_and_withholds_totals_until_recovery() {
+        let mut gpu = MockGv100::new(65);
+        let mut hbm = HbmSession::default();
+        let mut ecc = Gv100FbpaEccCollector::default();
+        hbm.request(&mut gpu, 82, |_| {});
+        gpu.ecc_words = [0, 0xbadf5040, 0];
+        ecc.sweep(&mut gpu, &mut hbm, |_| {}, |_, _, _| panic!());
+        assert!(!ecc.sample.valid && !ecc.sample.fault_latched);
+        for index in 0..5 {
+            assert_eq!(ecc.sample.sysfs_fields(index), None);
+        }
+        assert_eq!(gpu.coeff, [0x0001_4102; FBPA_COUNT]);
+        assert_eq!(
+            ecc.sample.rm_control(CMD_FB_ECC_GET_ERRORS, &mut [0; 1552]),
+            status::NOT_SUPPORTED
+        );
+        gpu.ecc_words = [0; 3];
+        ecc.sweep(&mut gpu, &mut hbm, |_| {}, |_, _, _| panic!());
+        assert!(ecc.sample.valid && hbm.inhibited());
+        assert_eq!(hbm.request(&mut gpu, 74, |_| {}), HbmUnlockStatus::Skipped);
+        assert_eq!(gpu.writes, 2);
+    }
+
+    #[test]
+    fn preexisting_counts_overflow_and_failed_restore_preserve_containment() {
+        let mut gpu = MockGv100::new(65);
+        let mut hbm = HbmSession::default();
+        let mut ecc = Gv100FbpaEccCollector::default();
+        gpu.ecc_words = [0, 137, 0];
+        ecc.sweep(&mut gpu, &mut hbm, |_| {}, |_, _, _| {});
+        assert_eq!(ecc.sample.dram_corrected_total, 137);
+        assert_eq!(hbm.request(&mut gpu, 74, |_| {}), HbmUnlockStatus::Skipped);
+        assert_eq!(gpu.writes, 0);
+        gpu.ecc_words = [0x20000, 0, 0];
+        ecc.sweep(&mut gpu, &mut hbm, |_| {}, |_, _, _| {});
+        assert!(ecc.sample.quarantined && !ecc.sample.valid);
+        gpu.ecc_words = [0; 3];
+        ecc.sweep(&mut gpu, &mut hbm, |_| {}, |_, _, _| panic!());
+        assert!(!ecc.sample.valid);
+        let mut hbm = HbmSession::default();
+        let mut ecc = Gv100FbpaEccCollector::default();
+        hbm.request(&mut gpu, 82, |_| {});
+        gpu.ecc_words = [2, 1, 0];
+        gpu.dropped_writes = 1;
+        ecc.sweep(&mut gpu, &mut hbm, |_| {}, |_, _, _| {});
+        assert!(ecc.sample.quarantined && hbm.unknown());
+        assert_eq!(
+            hbm.request(&mut gpu, 74, |_| {}),
+            HbmUnlockStatus::ClockUnknown
+        );
     }
 
     #[test]
