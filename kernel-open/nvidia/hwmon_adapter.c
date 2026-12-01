@@ -17,6 +17,7 @@
 #include <linux/pci.h>
 #include <linux/sysfs.h>
 #include "hwmon_adapter.h"
+#include "pci_adapter.h"
 #include "clock_adapter.h"
 
 #define NV_RS_HWMON_MAX_GPUS 32
@@ -30,6 +31,9 @@ struct nv_rs_hwmon_slot {
     struct pci_dev *pdev;
     struct device *hwmon_dev;
     bool pg500;
+    struct nv_rs_pci *vid_pci;
+    const void *vid_board;
+    nv_rs_vid0_decode vid_decode;
     struct nv_rs_ecc_sample ecc;
     unsigned long ecc_stamp;
     atomic_t temp_mc;
@@ -144,6 +148,17 @@ static int nv_rs_hwmon_read(struct device *dev,
         return read_power(slot, attr, val);
     case hwmon_in:
         if (attr == hwmon_in_input) {
+            if (slot->pg500) {
+                u32 period, duty;
+                *val = 0;
+                mutex_lock(&nv_rs_hwmon_lock);
+                if (slot->vid_decode &&
+                    !nv_rs_pci_read32(slot->vid_pci, 0x20340, &period) &&
+                    !nv_rs_pci_read32(slot->vid_pci, 0x20344, &duty))
+                    *val = DIV_ROUND_CLOSEST(slot->vid_decode(slot->vid_board, period, duty), 1000u);
+                mutex_unlock(&nv_rs_hwmon_lock);
+                return *val ? 0 : -ENODATA;
+            }
             *val = atomic_read(&slot->volt_mv);
             return 0;
         }
@@ -316,6 +331,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     slot->pdev = pdev;
     slot->pg500 = pdev->device == 0x1db4;
     slot->ecc.valid = false;
+    slot->vid_decode = NULL;
     slot->power_stamp = 0;
     atomic_set(&slot->temp_mc, 35000);
     atomic_set(&slot->power_mw, 0);
@@ -323,7 +339,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     atomic_set(&slot->min_mw, 0);
     atomic_set(&slot->max_mw, 0);
     atomic_set(&slot->throttle_reason, 0);
-    atomic_set(&slot->volt_mv, 800);
+    atomic_set(&slot->volt_mv, slot->pg500 ? 0 : 800);
     atomic_set(&slot->gpc_mhz, 555);
     atomic_set(&slot->mem_mhz, 0);
     atomic_set(&slot->gpu_util_pct, 0);
@@ -358,6 +374,7 @@ void nv_rs_hwmon_unregister(struct pci_dev *pdev)
         if (nv_rs_hwmon_slots[i].in_use && nv_rs_hwmon_slots[i].pdev == pdev) {
             struct device *hwmon = nv_rs_hwmon_slots[i].hwmon_dev;
             nv_rs_hwmon_slots[i].ecc.valid = false;
+            nv_rs_hwmon_slots[i].vid_decode = NULL;
             nv_rs_hwmon_slots[i].power_stamp = 0;
             nv_rs_hwmon_slots[i].hwmon_dev = NULL;
 
@@ -389,7 +406,8 @@ void nv_rs_hwmon_update(u32 gpu_id,
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (slot->in_use && slot->hwmon_dev && slot->gpu_id == gpu_id) {
             atomic_set(&slot->temp_mc, (int)(temp_c * 1000u));
-            atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
+            if (!slot->pg500)
+                atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
             atomic_set(&slot->gpc_mhz, (int)gpc_mhz);
             atomic_set(&slot->mem_mhz, (int)mem_mhz);
             atomic_set(&slot->gpu_util_pct, (int)gpu_util_pct);
@@ -409,6 +427,19 @@ static struct nv_rs_hwmon_slot *find_slot_locked(u32 id)
             return s;
     }
     return NULL;
+}
+
+void nv_rs_hwmon_vid0(u32 id, struct nv_rs_pci *pci, const void *board, nv_rs_vid0_decode decode)
+{
+    struct nv_rs_hwmon_slot *slot;
+    mutex_lock(&nv_rs_hwmon_lock);
+    slot = find_slot_locked(id);
+    if (slot && slot->pg500) {
+        slot->vid_pci = pci;
+        slot->vid_board = board;
+        slot->vid_decode = decode;
+    }
+    mutex_unlock(&nv_rs_hwmon_lock);
 }
 
 void nv_rs_hwmon_power_update(u32 id, u32 power_mw, u32 cap_mw, u32 min_mw, u32 max_mw, u32 reason, u64 stamp)

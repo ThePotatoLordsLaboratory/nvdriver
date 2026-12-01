@@ -5,6 +5,9 @@
 #include <linux/types.h>
 
 struct pci_dev;
+struct nv_rs_pci;
+typedef u32 (*nv_rs_vid0_decode)(const void *board, u32 period, u32 duty);
+void nv_rs_hwmon_vid0(u32 id, struct nv_rs_pci *pci, const void *board, nv_rs_vid0_decode decode);
 
 /* Layout shared with the Rust FBPA collector. */
 struct nv_rs_ecc_fault {

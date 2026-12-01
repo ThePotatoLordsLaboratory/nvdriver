@@ -168,12 +168,69 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
 pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     target_gpc_ndiv: u16,
+    delay_us: D,
+) -> P0BoostStatus {
+    boost_gv100_p0_profile(regs, target_gpc_ndiv, false, delay_us)
+}
+
+fn targets(gpc: u16, pg500: bool) -> [u16; 4] {
+    if pg500 {
+        let ratio = |cap: u32| (u32::from(gpc.min(184)) * cap / 184) as u16;
+        [ratio(175), ratio(165), ratio(171), gpc]
+    } else {
+        [
+            P0_XBAR_NDIV.min(gpc),
+            P0_NVD_NDIV.min(gpc),
+            P0_SYS_NDIV.min(gpc),
+            gpc,
+        ]
+    }
+}
+
+/// Read the four locked request latches in XBAR, NVD, SYS, GPC order.
+pub fn pg500_boot_dividers(regs: &mut impl RegisterIo) -> Option<[u16; 4]> {
+    let mut dividers = [0; 4];
+    for (div, base) in dividers.iter_mut().zip(NAFLLS) {
+        let req = rd(regs, base + NAFLL_OFF_SW_FREQ_REQ);
+        let ctrl = rd(regs, base + NAFLL_OFF_CTRL);
+        let ndiv = ((req & NAFLL_NDIV_MASK) >> 4) as u16;
+        if is_bus_error(req)
+            || is_bus_error(ctrl)
+            || ctrl & NAFLL_LOCKED_MASK != NAFLL_LOCKED_MASK
+            || !(1..=172).contains(&ndiv)
+        {
+            return None;
+        }
+        *div = ndiv;
+    }
+    Some(dividers)
+}
+
+pub fn pg500_latched(regs: &mut impl RegisterIo, gpc: u16) -> bool {
+    NAFLLS.iter().zip(targets(gpc, true)).all(|(base, target)| {
+        let req = rd(regs, base + NAFLL_OFF_SW_FREQ_REQ);
+        let ctrl = rd(regs, base + NAFLL_OFF_CTRL);
+        !is_bus_error(req)
+            && !is_bus_error(ctrl)
+            && ctrl & NAFLL_LOCKED_MASK == NAFLL_LOCKED_MASK
+            && req & 0x1ffc == (u32::from(target) << 4 | NAFLL_SW_OVERRIDE_NDIV)
+    }) && rd(regs, LDIV_0) == P0_LDIV_VAL
+        && rd(regs, LDIV_1) == P0_LDIV_VAL
+}
+
+#[inline(never)]
+pub fn boost_gv100_p0_profile<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    target_gpc_ndiv: u16,
+    pg500: bool,
     mut delay_us: D,
 ) -> P0BoostStatus {
     if target_gpc_ndiv == 0 {
         return P0BoostStatus::Disabled;
     }
-    if !(MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV).contains(&target_gpc_ndiv) {
+    if (pg500 && target_gpc_ndiv > 184)
+        || !(MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV).contains(&target_gpc_ndiv)
+    {
         return P0BoostStatus::InvalidTarget(target_gpc_ndiv);
     }
 
@@ -219,13 +276,18 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     wr(regs, LDIV_1, P0_LDIV_VAL);
 
     // Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to P0 targets.
-    let targets = [
-        P0_XBAR_NDIV.min(target_gpc_ndiv),
-        P0_NVD_NDIV.min(target_gpc_ndiv),
-        P0_SYS_NDIV.min(target_gpc_ndiv),
-        target_gpc_ndiv,
-    ];
+    let targets = targets(target_gpc_ndiv, pg500);
     ramp_naflls(regs, orig_ndiv, targets, &mut delay_us);
+    if pg500 {
+        // A domain already at the target did not participate in the ramp.
+        for (i, base) in NAFLLS.iter().enumerate() {
+            if orig_ndiv[i] == targets[i]
+                && orig_req[i] & NAFLL_SW_OVERRIDE_NDIV != NAFLL_SW_OVERRIDE_NDIV
+            {
+                write_nafll_ndiv(regs, *base, targets[i]);
+            }
+        }
+    }
 
     P0BoostStatus::Boosted {
         saved,
@@ -375,6 +437,33 @@ mod tests {
             self.regs.insert(offset, value);
             Ok(())
         }
+    }
+
+    #[test]
+    fn pg500_proportional_fabric_and_every_clock_latch() {
+        let mut regs = MockGv100::new(BOOT0_GV100);
+        for ndiv in 74..=184 {
+            assert!(matches!(
+                boost_gv100_p0_profile(&mut regs, ndiv, true, |_| {}),
+                P0BoostStatus::Boosted { .. }
+            ));
+            assert!(pg500_latched(&mut regs, ndiv));
+            for (base, cap) in [(NAFLL_XBAR, 175), (NAFLL_SYS, 171), (NAFLL_NVD, 165)] {
+                let req = rd(&mut regs, base + NAFLL_OFF_SW_FREQ_REQ);
+                assert_eq!((req >> 4) & 511, u32::from(ndiv) * cap / 184);
+            }
+        }
+        assert!(pg500_boot_dividers(&mut regs).is_none());
+        for base in NAFLLS {
+            let off = base + NAFLL_OFF_SW_FREQ_REQ;
+            let saved = regs.regs.insert(off, 0xbad00001).unwrap();
+            assert!(!pg500_latched(&mut regs, 184));
+            regs.regs.insert(off, saved);
+        }
+        assert_eq!(
+            boost_gv100_p0_profile(&mut regs, 185, true, |_| {}),
+            P0BoostStatus::InvalidTarget(185)
+        );
     }
 
     #[test]

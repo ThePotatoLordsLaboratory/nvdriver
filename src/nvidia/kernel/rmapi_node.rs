@@ -799,7 +799,9 @@ pub(crate) unsafe fn update_live_telemetry(
     }
     // Zero invalidates a prior reading after an unverified HBM transition.
     f.live_mclk_khz = mclk_khz;
-    if let Some(uv) = hw_volt_uv {
+    if f.pci_device_id == 0x1db4_10de {
+        f.live_volt_uv = hw_volt_uv.unwrap_or(0);
+    } else if let Some(uv) = hw_volt_uv {
         if (500_000..=1_200_000).contains(&uv) {
             f.live_volt_uv = uv;
         }

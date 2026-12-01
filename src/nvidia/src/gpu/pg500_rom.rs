@@ -21,6 +21,9 @@ pub struct Board {
     pub hbm_sites: [u8; 4],
     pub hbm_device: u8,
     pub memory_channel: u8,
+    pub policy_delay_us: u16,
+    pub policy_up_uv: u32,
+    pub policy_down_uv: u32,
     pub settle_us: u16,
     pub min_uv: u32,
     pub max_uv: u32,
@@ -341,6 +344,9 @@ pub fn parse(rom: &[u8]) -> Option<Board> {
         hbm_sites: sites,
         hbm_device: channel[1],
         memory_channel,
+        policy_delay_us: word(policy, 5)?,
+        policy_up_uv: dword(policy, 9)?,
+        policy_down_uv: dword(policy, 13)?,
         settle_us,
         min_uv,
         max_uv,
@@ -350,11 +356,11 @@ pub fn parse(rom: &[u8]) -> Option<Board> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     extern crate std;
     // Sparse (offset, size, bytes) records preserve table positions without shipping firmware.
-    fn fixture() -> std::vec::Vec<u8> {
+    pub(in crate::gpu) fn fixture() -> std::vec::Vec<u8> {
         let mut rom = std::vec![0; 0x4f000];
         let mut rec = include_bytes!("fixtures/pg500-tables.bin").as_slice();
         while !rec.is_empty() {

@@ -2,6 +2,30 @@
 
 The PCIe 16 GB board (10de:1db4) starts at its firmware clocks and voltage. A zero HBM request restores the first verified baseline for this attachment. The boot-voltage graphics clock ceiling for an explicit clock request is 1,290 MHz. The board advertises a maximum graphics clock of 1,380 MHz.
 
+## Milestone 4 voltage and clocks
+
+The PG500 driver reads VID0 period at BAR0 `0x20340` and duty at `0x20344` for each `hwmon/in0_input` read. The validated ROM supplies the transfer `nominal_uV = base_uV + duty × scale_uV / period`. On the measured board the base is 300,000 µV, scale is 1,000,000 µV and settle time is 128 µs. The attribute rounds to the nearest mV. A missing board profile, failed bus read, busy or reserved bits, zero period, duty above period or voltage outside ROM limits returns `ENODATA`. This reports the programmed nominal rail voltage.
+
+| Stock 580.173.02 observation | Duty / period | Nominal µV | Expected hwmon mV |
+| --- | --- | ---: | ---: |
+| Idle, 135 MHz | 64 / 160 | 700,000 | 700 |
+| Firmware boot, 555 MHz | 67 / 160 | 718,750 | 719 |
+| Application clock, 1,245 MHz | 68 / 160 | 725,000 | 725 |
+| Sustained GEMM, 1,365–1,372 MHz | 76 / 160 | 775,000 | 775 |
+| Peak boost, 1,380 MHz | 77 / 160 | 781,250 | 781 |
+
+Both `v100_p0_gpc_ndiv` and `v100_p0_volt_uv` can be supplied at module load or changed under `/sys/module/nvidia_rs/parameters/`. Each PG500 attachment saves its valid pre-change PWM. Zero voltage leaves VOLT unloaded on a fresh attachment. A nonzero request must fall between that attachment's boot voltage and the lesser of 825,000 µV and the ROM maximum. An out-of-range request inhibits high clocks on that card. Reading the global parameter echoes the request. Read hwmon and the clocks to see what the board applied.
+
+GPC through NDIV 172 (1,290 MHz) uses the boot rail. For 173–183 the driver requires at least 775,000 µV requested and measured. NDIV 184 requires at least 781,250 µV requested and measured. A request for a lower clock takes precedence over a high voltage setting. The PG500 fabric targets are the integer parts of `GPC_NDIV × ceiling / 184`, with XBAR 175 (1,312.5 MHz), SYS 171 (1,282.5 MHz) and NVD 165 (1,237.5 MHz). Both P0 LDIV registers use `0x87100202`.
+
+With low clocks verified, the driver uploads device, rail and policy groups, issues VOLT LOAD, and compares the rail GET reply with the boot PWM. Each SET (unit `0x0e`, function 2) moves at most 25,000 µV. After at least 2,000 µs it reads back the period and duty, checks the expected count within one tick, and checks the realized step size. A failed ramp inhibits high clocks for the attachment and attempts bounded rollback from the observed PWM. An unsuccessful restore stays pending. To lower voltage after a boost, the driver first verifies all four clock request latches and their lock bits, along with either the two P0 LDIV values or the restored attachment values. It then requests the saved boot voltage in bounded steps and checks the saved duty within one count.
+
+### VOLT lifetime and detach evidence
+
+In the 580.178.04 RM object identified below, `_nv017934rm` dispatches the firmware-facing board-object serializer. The layout differs from the host object views. In the matching PMU image the rail constructor copies wire offset `0x11` to the boot-device selector used by LOAD. The PG500 group contains PWM device zero. The signed firmware function-3 handler at decoded code-file offset `0x242f5` runs three initialization helpers and sets the loaded flag. Its 16-byte request has no load/disable argument. In the RM teardown path `_nv016598rm` and `_nv060701rm` release host group state. The management detach in `_nv052000rm` quiesces the PMU. Firmware pack SHA-256 is `681b0cee99790916693178bafef281d648113f6f653abb5a50ac9e43f803aecc`, decoded PMU code SHA-256 is `6c58617a8a38cd431f60aed52317f95950d07fdbe52e919314731ecae6921950`.
+
+Returning to boot voltage keeps the loaded groups for the attachment. Teardown verifies the final PWM, sends management unit `0x0f`, function 1 on the high-priority queue and waits for the event if requested. Kernel logs include group errors, LOAD/GET/SET statuses, boot and requested µV, raw before/after duty, the clock acknowledgement before a rail change, and the detach result. `0xffffffff` in a VOLT operation status field denotes an operation that was skipped. Successful detach after a voltage load requires the reset and fallback flags both clear. The following hardware acceptance remains open for Milestone 4.
+
 ## Power and temperature
 
 The PG500 TGP policy uses logical channel 0. Its three unity-weight relations point to channels 3, 4 and 5, the three INA3221 lanes at 7-bit address 0x40. The other INA3221 at 0x41 is a distinct device on the same dedicated PMGR I²C pad. Its channels lie outside the TGP sum. Both monitor identities must match. Each TGP lane uses its own ROM resistance, 5 mΩ on the captured board.
@@ -18,7 +42,7 @@ Every poll invalidates the reply area before each RPC and requires synchronous s
 
 `v100_power_limit_mw=0` selects the ROM rated limit. An explicit value is clamped between ROM minimum and maximum. The runtime checks measured TGP and core temperature before permitting boost and on each periodic tick. At 95% of cap or 75 °C it steps GPC down by eight NDIV after one second of pressure. At the cap it steps down immediately. HBM returns to its attachment baseline while throttling. Recovery advances by four NDIV per five seconds of headroom at or below 88% of cap and 71 °C, starting at the baseline when necessary. Missing power, missing core temperature, a tick gap over three seconds, or a temperature of 80 °C requests baseline clocks and inhibits HBM raises. ECC inhibition also applies.
 
-This is a host supervisory limit. Load transients between samples and power at baseline clocks can exceed it. No autonomous Falcon PWR_POLICY has been loaded. The supervisor leaves the rail alone. If an explicit voltage override was applied at startup, teardown checks restoration of the saved clock configuration before requesting the boot voltage.
+This is a host supervisory limit. Load transients between samples and power at baseline clocks can exceed it. No autonomous Falcon PWR_POLICY has been loaded. The supervisor permits a voltage raise for a high graphics-clock request only with a clear reason and healthy sensors. When it reduces GPC to NDIV 172 or below, it verifies the clock transition before returning the rail to the saved boot duty.
 
 | Interface | PG500 value |
 | --- | --- |
@@ -38,6 +62,13 @@ The ROM identifies sites 11–14 (type 0x70), combined device 15 (0x71) and chan
 2. At idle, record timestamped hwmon and NVML power in corresponding units for ten consecutive ticks. Both must be live, plausible and track one another. Check the 100/250/250 W limits and unavailable HBM temperature. On a mock or failed read, require unavailable power and baseline clocks. Preserve the first diagnostic and stop load qualification on a missing reading.
 3. Under a bounded exact-output workload, compare the power trend to stock. With boot voltage, request GPC 172 and HBM 74. Lower the requested cap to 100000 mW and observe the active cap, measured clocks, HBM restoration and throttle reason as measured power crosses the working threshold. Record peaks and dwell times. Restore the rated cap and verify gradual recovery only after headroom returns. Confirm output and ECC throughout.
 4. Return both clock requests to zero, close clients and unload. Verify baseline clocks, GR result `4752001a 00000000`, PMU detach and subsequent stock initialization. A missing result, sensor error or new ECC fault leaves the corresponding hardware check open.
+
+### Milestone 4 isolated GPU0 warm-cycle checklist
+
+1. Record source, module, firmware, kernel and board identities. Use only the isolated PG500 under test. Save timestamped serial logs from first open through unload. Establish the zero/zero/zero HBM/GPC/voltage baseline, including the four request registers, both LDIVs, VID0 pair, power, core temperature and ECC. On the characterized board expect period 160, duty 67 and 719 mV. Request GPC 184 with voltage zero, then with an out-of-range 910,000 µV request. Require GPC at or below 172 and the boot duty in both cases. Return requests to zero and verify the baseline detach.
+2. Warm attach with defaults. Set voltage to 775,000 while GPC is zero, then request GPC 183. Capture the clock acknowledgement, LOAD/GET success, each SET and the measured PWM before the high-clock latch. Expect duty 76 and 775 mV at the sustained bin. Set GPC 172, confirm all four low-clock latches before the first downward SET, and confirm return to boot duty. Repeat with 781,250 µV and GPC 184. On this board the exact nominal upward duty sequence from 67 is 71, 75, 77. Expect GPC/XBAR/SYS/NVD NDIV 184/175/171/165 and both LDIVs `0x87100202`. Set GPC zero and check restoration of the original registers followed by the nominal downward sequence 73, 69, 67. Record any one-count deviations and apply the measured voltage threshold for each bin.
+3. During a verified high-clock interval, run a time-bounded 8192³ FP16 GEMM with exact output verification. Sample clocks, hwmon voltage, hwmon/NVML power, core temperature, throttle reason and ECC with timestamps. At 100,000 mW require active power throttling, HBM restoration if explicitly raised, and low-clock verification before a downward SET. Return the cap to zero (rated 250 W) and verify the five-second recovery dwell. Require exact workload output and zero new ECC faults.
+4. Complete at least three consecutive warm attach/scale/restore/detach cycles with VOLT loaded and no intervening reset. Include live requests, boot parameters `v100_p0_volt_uv=781250 v100_p0_gpc_ndiv=184`, and teardown with those high requests still active. Also exercise a live voltage request of zero while GPC still requests 184. For **each** detach require final period and boot duty, `rail_restored=1`, `unload_st=0 detached=1 reset=0 fallback=0`, PMU note `504d0072 00000003` and GR result `4752001a 00000000`. Retain the next first-open evidence for each warm attachment. Stop at the first timeout, missing acknowledgement, failed restore or fallback. Stock rebind and first-open verification follow successful clean teardown under the hardware procedure.
 
 ## Volatile DRAM ECC
 

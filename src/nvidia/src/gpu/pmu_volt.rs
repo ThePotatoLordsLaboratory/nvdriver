@@ -294,6 +294,49 @@ pub fn write_volt_policy_single_rail_entry(buf: &mut [u8; VOLT_POLICY_ENTRY_BYTE
     buf[0x04] = rail_idx;
 }
 
+/// Signed GV100 CMD_SET entry serializers (group dispatch at _nv017934rm,
+/// vtable +0x10). The legacy +0x08 object views have different layouts.
+pub fn pg500_entries(
+    b: &super::pg500_rom::Board,
+    boot: super::pg500_volt::Pwm,
+    dev: &mut [u8; VOLT_DEVICE_ENTRY_BYTES],
+    rail: &mut [u8; VOLT_RAIL_ENTRY_BYTES],
+    policy: &mut [u8; VOLT_POLICY_ENTRY_BYTES],
+) -> bool {
+    if super::pg500_volt::Pwm::decode(b, boot.period, boot.duty) != Some(boot) {
+        return false;
+    }
+    // Caller supplies zero-initialized buffers. _nv060674rm / _nv016576rm.
+    dev[0] = 3;
+    dev[8..12].copy_from_slice(&u32::from(b.settle_us).to_le_bytes());
+    dev[12..16].copy_from_slice(&b.min_uv.to_le_bytes());
+    dev[16..20].copy_from_slice(&b.max_uv.to_le_bytes());
+    dev[20..24].copy_from_slice(&(b.scale_uv as u32 / boot.period).to_le_bytes());
+    dev[0x1c..0x20].copy_from_slice(&boot.period.to_le_bytes());
+    dev[0x20..0x24].copy_from_slice(&b.base_uv.to_le_bytes());
+    dev[0x24..0x28].copy_from_slice(&b.scale_uv.to_le_bytes());
+    dev[0x28] = 4; // THERM_VID_PWM_0
+    dev[0x2c] = 0xff;
+
+    // _nv060754rm. Firmware accepts type 2 on this path. The explicit
+    // client owns only the default PWM device and has no VFE objects.
+    rail[0] = 2;
+    rail[6..16].fill(0xff);
+    rail[0x11] = 0; // Boot device index consumed by VOLT_LOAD.
+    rail[0x13] = 0xff;
+    rail[0x18] = 1;
+    rail[0x38..0x3c].copy_from_slice(&boot.uv.to_le_bytes());
+    rail[0x3c] = 1; // LOGIC
+
+    // _nv016625rm. Index zero is the LOGIC rail. Firmware reads the
+    // delay and the two step sizes from +8, +0xc and +0x10.
+    policy[0] = 4;
+    policy[8..10].copy_from_slice(&b.policy_delay_us.to_le_bytes());
+    policy[12..16].copy_from_slice(&b.policy_up_uv.to_le_bytes());
+    policy[16..20].copy_from_slice(&b.policy_down_uv.to_le_bytes());
+    true
+}
+
 /// Builds a `RM_PMU_UNIT_VOLT` `BOARDOBJ_GRP_CMD` RPC (`_nv012207rm`, `0x14` bytes).
 pub fn build_volt_boardobjgrp_set_rpc(class_id: u8) -> [u8; RPC_SIZE_BOARDOBJGRP_CMD] {
     let mut rpc = [0u8; RPC_SIZE_BOARDOBJGRP_CMD];
@@ -337,12 +380,21 @@ pub fn init_volt_set_voltage_rpc(
     rail_idx: u8,
     target_uv: u32,
 ) {
+    encode_volt_set_voltage_rpc(rpc, client_id, rail_idx, clamp_safe_volt_uv(target_uv));
+}
+
+/// Board-specific callers validate the voltage against their rail before encoding.
+pub fn encode_volt_set_voltage_rpc(
+    rpc: &mut [u8; RPC_SIZE_VOLT_SET_VOLTAGE],
+    client_id: u8,
+    rail_idx: u8,
+    target_uv: u32,
+) {
     let zero = core::hint::black_box(0u8);
     for b in rpc.iter_mut() {
         *b = core::hint::black_box(zero);
     }
-    let clamped_uv = clamp_safe_volt_uv(target_uv);
-    let uv = clamped_uv.to_le_bytes();
+    let uv = target_uv.to_le_bytes();
     rpc[1] = UNIT_VOLT;
     rpc[2] = FUNC_VOLT_SET_VOLTAGE;
     rpc[0x10] = client_id;

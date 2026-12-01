@@ -78,6 +78,8 @@ pub struct Outcome {
     pub kernel_state: u32,
     /// The detach command and, when asked for, its event completed.
     pub detached: bool,
+    /// Actual command or event-wait status, when detach was attempted.
+    pub detach_status: Option<NvStatus>,
     /// The reset sequence was requested from the provider.
     pub reset: bool,
 }
@@ -102,7 +104,7 @@ fn engine_reset<S: Io>(io: &mut S, hold: bool) -> Result<(), NvStatus> {
     Ok(())
 }
 
-fn detach<S: Io>(io: &mut S, transport: &mut Transport) -> Result<bool, NvStatus> {
+fn detach<S: Io>(io: &mut S, transport: &mut Transport) -> Result<NvStatus, NvStatus> {
     io.memory_system_quiesce()?;
     transport.detach_pending = true;
     let mut request = detach_request();
@@ -112,16 +114,16 @@ fn detach<S: Io>(io: &mut S, transport: &mut Transport) -> Result<bool, NvStatus
         io.read32(Queue::High.head())?;
     }
     if status != NvStatus::OK {
-        return Ok(false);
+        return Ok(status);
     }
     if request[DETACH_WAIT_OFFSET] == 0 {
-        return Ok(true);
+        return Ok(NvStatus::OK);
     }
     let mut scratch = [0u8; DETACH_BYTES];
     let waited = transport.wait(io, DETACH_WAIT_LINE, &mut scratch, |transport| {
         !transport.detach_pending
     })?;
-    Ok(waited == NvStatus::OK)
+    Ok(waited)
 }
 
 pub fn unload<S: Io>(
@@ -133,12 +135,15 @@ pub fn unload<S: Io>(
         status: NvStatus::OK,
         kernel_state: inputs.kernel_state,
         detached: false,
+        detach_status: None,
         reset: false,
     };
     if !inputs.pmu_9a2 {
         match inputs.kernel_state {
             STATE_INIT_DONE if transport.is_ready() => {
-                outcome.detached = detach(io, transport)?;
+                let status = detach(io, transport)?;
+                outcome.detach_status = Some(status);
+                outcome.detached = status == NvStatus::OK;
                 if outcome.detached {
                     io.write32(IRQMCLR, MESSAGE_INTERRUPT)?;
                 }
