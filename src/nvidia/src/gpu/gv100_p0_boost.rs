@@ -170,13 +170,22 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     target_gpc_ndiv: u16,
     delay_us: D,
 ) -> P0BoostStatus {
-    boost_gv100_p0_profile(regs, target_gpc_ndiv, false, delay_us)
+    boost_gv100_p0_profile(regs, target_gpc_ndiv, false, None, delay_us)
 }
 
-fn targets(gpc: u16, pg500: bool) -> [u16; 4] {
+/// `boot` holds the attachment's XBAR, NVD, SYS and GPC request dividers
+/// before its first boost. A PG500 fabric clock follows the graphics clock
+/// in proportion but is never requested below its own boot divider.
+fn targets(gpc: u16, pg500: bool, boot: [u16; 4]) -> [u16; 4] {
     if pg500 {
-        let ratio = |cap: u32| (u32::from(gpc.min(184)) * cap / 184) as u16;
-        [ratio(175), ratio(165), ratio(171), gpc]
+        let ratio =
+            |cap: u32, floor: u16| ((u32::from(gpc.min(184)) * cap / 184) as u16).max(floor);
+        [
+            ratio(175, boot[0]),
+            ratio(165, boot[1]),
+            ratio(171, boot[2]),
+            gpc,
+        ]
     } else {
         [
             P0_XBAR_NDIV.min(gpc),
@@ -206,23 +215,32 @@ pub fn pg500_boot_dividers(regs: &mut impl RegisterIo) -> Option<[u16; 4]> {
     Some(dividers)
 }
 
-pub fn pg500_latched(regs: &mut impl RegisterIo, gpc: u16) -> bool {
-    NAFLLS.iter().zip(targets(gpc, true)).all(|(base, target)| {
-        let req = rd(regs, base + NAFLL_OFF_SW_FREQ_REQ);
-        let ctrl = rd(regs, base + NAFLL_OFF_CTRL);
-        !is_bus_error(req)
-            && !is_bus_error(ctrl)
-            && ctrl & NAFLL_LOCKED_MASK == NAFLL_LOCKED_MASK
-            && req & 0x1ffc == (u32::from(target) << 4 | NAFLL_SW_OVERRIDE_NDIV)
-    }) && rd(regs, LDIV_0) == P0_LDIV_VAL
+/// `boot` is `SavedP0State::orig_ndiv` of the attachment's first boost.
+pub fn pg500_latched(regs: &mut impl RegisterIo, gpc: u16, boot: [u16; 4]) -> bool {
+    NAFLLS
+        .iter()
+        .zip(targets(gpc, true, boot))
+        .all(|(base, target)| {
+            let req = rd(regs, base + NAFLL_OFF_SW_FREQ_REQ);
+            let ctrl = rd(regs, base + NAFLL_OFF_CTRL);
+            !is_bus_error(req)
+                && !is_bus_error(ctrl)
+                && ctrl & NAFLL_LOCKED_MASK == NAFLL_LOCKED_MASK
+                && req & 0x1ffc == (u32::from(target) << 4 | NAFLL_SW_OVERRIDE_NDIV)
+        })
+        && rd(regs, LDIV_0) == P0_LDIV_VAL
         && rd(regs, LDIV_1) == P0_LDIV_VAL
 }
 
+/// `boot` is `None` on the first boost of an attachment, when the dividers
+/// read here are the boot dividers. A later step passes the `orig_ndiv` the
+/// first boost saved.
 #[inline(never)]
 pub fn boost_gv100_p0_profile<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     target_gpc_ndiv: u16,
     pg500: bool,
+    boot: Option<[u16; 4]>,
     mut delay_us: D,
 ) -> P0BoostStatus {
     if target_gpc_ndiv == 0 {
@@ -276,7 +294,7 @@ pub fn boost_gv100_p0_profile<R: RegisterIo, D: FnMut(u32)>(
     wr(regs, LDIV_1, P0_LDIV_VAL);
 
     // Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to P0 targets.
-    let targets = targets(target_gpc_ndiv, pg500);
+    let targets = targets(target_gpc_ndiv, pg500, boot.unwrap_or(orig_ndiv));
     ramp_naflls(regs, orig_ndiv, targets, &mut delay_us);
     if pg500 {
         // A domain already at the target did not participate in the ramp.
@@ -442,28 +460,82 @@ mod tests {
     #[test]
     fn pg500_proportional_fabric_and_every_clock_latch() {
         let mut regs = MockGv100::new(BOOT0_GV100);
+        let boot = pg500_boot_dividers(&mut regs).unwrap();
+        assert_eq!(boot, [74; 4]);
         for ndiv in 74..=184 {
             assert!(matches!(
-                boost_gv100_p0_profile(&mut regs, ndiv, true, |_| {}),
+                boost_gv100_p0_profile(&mut regs, ndiv, true, Some(boot), |_| {}),
                 P0BoostStatus::Boosted { .. }
             ));
-            assert!(pg500_latched(&mut regs, ndiv));
+            assert!(pg500_latched(&mut regs, ndiv, boot));
             for (base, cap) in [(NAFLL_XBAR, 175), (NAFLL_SYS, 171), (NAFLL_NVD, 165)] {
                 let req = rd(&mut regs, base + NAFLL_OFF_SW_FREQ_REQ);
-                assert_eq!((req >> 4) & 511, u32::from(ndiv) * cap / 184);
+                assert_eq!((req >> 4) & 511, (u32::from(ndiv) * cap / 184).max(74));
             }
         }
         assert!(pg500_boot_dividers(&mut regs).is_none());
         for base in NAFLLS {
             let off = base + NAFLL_OFF_SW_FREQ_REQ;
             let saved = regs.regs.insert(off, 0xbad00001).unwrap();
-            assert!(!pg500_latched(&mut regs, 184));
+            assert!(!pg500_latched(&mut regs, 184, boot));
             regs.regs.insert(off, saved);
         }
         assert_eq!(
-            boost_gv100_p0_profile(&mut regs, 185, true, |_| {}),
+            boost_gv100_p0_profile(&mut regs, 185, true, Some(boot), |_| {}),
             P0BoostStatus::InvalidTarget(185)
         );
+    }
+
+    fn ndiv(regs: &mut MockGv100, base: u32) -> u16 {
+        ((rd(regs, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 511) as u16
+    }
+
+    #[test]
+    fn pg500_fabric_never_drops_below_its_boot_dividers() {
+        // Unequal boot dividers, each above the proportional value at a low GPC.
+        let boot = [150, 140, 160, 74];
+        for gpc in 74..=184u16 {
+            let mut regs = MockGv100::new(BOOT0_GV100);
+            for (base, ndiv) in NAFLLS.iter().zip(boot) {
+                regs.regs.insert(
+                    base + NAFLL_OFF_SW_FREQ_REQ,
+                    0x3020_0000 | u32::from(ndiv) << 4,
+                );
+            }
+            // The first boost of an attachment reads the floor itself.
+            let P0BoostStatus::Boosted { saved, .. } =
+                boost_gv100_p0_profile(&mut regs, gpc, true, None, |_| {})
+            else {
+                panic!("expected a boost at {gpc}");
+            };
+            assert_eq!(saved.orig_ndiv, boot);
+            let got = NAFLLS.map(|base| ndiv(&mut regs, base));
+            let ratio = |cap: u32| (u32::from(gpc) * cap / 184) as u16;
+            assert_eq!(
+                got,
+                [
+                    ratio(175).max(150),
+                    ratio(165).max(140),
+                    ratio(171).max(160),
+                    gpc
+                ]
+            );
+            assert!(got[..3].iter().zip(boot).all(|(now, boot)| *now >= boot));
+            assert!(pg500_latched(&mut regs, gpc, boot));
+            // A later step down keeps the saved floor, not the current clocks.
+            assert!(matches!(
+                boost_gv100_p0_profile(&mut regs, 74, true, Some(saved.orig_ndiv), |_| {}),
+                P0BoostStatus::Boosted { .. }
+            ));
+            assert_eq!(NAFLLS.map(|base| ndiv(&mut regs, base)), boot);
+            assert!(pg500_latched(&mut regs, 74, boot));
+            // The proportional targets without a floor would not latch here.
+            assert!(!pg500_latched(&mut regs, 74, [1; 4]));
+        }
+        // The stock top bin is unchanged by a boot floor of 74.
+        assert_eq!(targets(184, true, [74; 4]), [175, 165, 171, 184]);
+        assert_eq!(targets(172, true, [74; 4]), [163, 154, 159, 172]);
+        assert_eq!(targets(74, true, [74; 4]), [74; 4]);
     }
 
     #[test]

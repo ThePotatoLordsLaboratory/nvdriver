@@ -124,7 +124,7 @@ MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV ta
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_volt_uv, "LOGIC rail target in uV (0=boot; live PG500 range measured boot..825000; SXM2 startup range 800000..1050000)");
+MODULE_PARM_DESC(v100_p0_volt_uv, "LOGIC rail target in uV (0=boot; live PG500 range measured boot..825000, the boot value itself probes PMU VOLT without a SET; SXM2 startup range 800000..1050000)");
 u32 nv_rs_v100_p0_volt_uv(void) { return READ_ONCE(v100_p0_volt_uv); }
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz)
 {
@@ -146,6 +146,16 @@ void nv_rs_pg500_rail_log(u32 id, u32 request_uv, u32 pwm, bool inhibited, bool 
 {
     pr_info("nvidia_rs: PG500 gpu=%08x rail request_uv=%u pwm_after=%#x inhibited=%u restore_pending=%u\n",
             id, request_uv, pwm, inhibited, restore_pending);
+}
+void nv_rs_pg500_volt_set_log(u32 id, u32 target_uv, u32 pwm_before)
+{
+    pr_info("nvidia_rs: PG500 gpu=%08x VOLT SET issuing target_uv=%u pwm_before=%#x\n",
+            id, target_uv, pwm_before);
+}
+void nv_rs_pg500_volt_status_log(u32 id, u32 status, bool valid, u32 cur_uv, u32 max_uv)
+{
+    pr_info("nvidia_rs: PG500 gpu=%08x VOLT rail GET_STATUS status_st=%#x valid=%u cur_uv=%u voltMaxuV=%#x\n",
+            id, status, valid, cur_uv, max_uv);
 }
 void nv_rs_pg500_unload_log(u32 id, u32 unload_st, bool detached, bool reset, bool fallback, bool restored)
 {

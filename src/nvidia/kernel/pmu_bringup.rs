@@ -96,6 +96,8 @@ extern "C" {
     fn nv_rs_pg500_clock_ack(id: u32, xbar: u32, nvd: u32, sys: u32, gpc: u32);
     fn nv_rs_pg500_group_failure(id: u32, class: u32, status: u32);
     fn nv_rs_pg500_rail_log(id: u32, request_uv: u32, pwm: u32, inhibited: bool, restore_pending: bool);
+    fn nv_rs_pg500_volt_set_log(id: u32, target_uv: u32, pwm_before: u32);
+    fn nv_rs_pg500_volt_status_log(id: u32, status: u32, valid: bool, cur_uv: u32, max_uv: u32);
     fn nv_rs_pg500_unload_log(id: u32, status: u32, detached: bool, reset: bool, fallback: bool, restored: bool);
     fn nv_rs_volt_scale_log(
         gpu_id: u32,
@@ -2605,9 +2607,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 let mut init_cap = limit();
                                 let (mut allowed_gpc, mut allow_hbm) = supervise(&mut governor, io.registers, req_gpc, init_cap, init_power_mw);
                                 if let Some(b) = board.as_ref() {
-                                    if allow_hbm && allowed_gpc > 172 && field!(io, rail).can_raise(b, override_uv)
-                                        && unsafe { nv_rs_pci_ecc_guard(io.registers.pci_token()) } == 0
-                                        && pg500_boot_dividers(io.registers).is_some() {
+                                    // A rail request is served with the clocks at boot. It does
+                                    // not need, and never accompanies, a clock above 172.
+                                    let low_clocks = pg500_boot_dividers(io.registers).is_some();
+                                    let supervised = allow_hbm
+                                        && unsafe { nv_rs_pci_ecc_guard(io.registers.pci_token()) } == 0;
+                                    if field!(io, rail).serve_now(b, override_uv, low_clocks, supervised) {
                                         runtime_ecc_sweep(io.registers, ecc, &mut hbm, &mut live_mclk_khz);
                                         if ecc.sample.valid && !hbm.inhibited() {
                                             pg500_change_rail(&mut io, b, override_uv);
@@ -2650,7 +2655,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 let mut p0_restore = {
                                     match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0_profile(
                                         io.registers,
-                                        target_gpc, pg500,
+                                        target_gpc, pg500, None,
                                         |us| unsafe { nv_rs_os_busy_us(us) },
                                     ) {
                                         nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
@@ -2671,15 +2676,20 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         _ => None,
                                     }
                                 };
-                                let mut restore_pending = pg500 && p0_restore.is_some()
-                                    && !pg500_latched(io.registers, target_gpc);
+                                let mut restore_pending = pg500 && p0_restore.is_some_and(|saved| {
+                                    !pg500_latched(io.registers, target_gpc, saved.orig_ndiv)
+                                });
                                 if restore_pending {
                                     governor.reason = nv_rs_core::gpu::pg500_governor::SENSOR;
                                     allow_hbm = false;
                                 }
                                 if let Some(b) = board.as_ref() {
-                                    if field!(io, rail).restore_pending && !restore_pending
-                                        && (target_gpc <= 172 || p0_restore.is_none()) && pg500_boot_dividers(io.registers).is_some() {
+                                    // A rail raised for the current request stays up at low
+                                    // clocks. A changed request or supervisor pressure lowers it.
+                                    let low_clocks = !restore_pending
+                                        && (target_gpc <= 172 || p0_restore.is_none())
+                                        && pg500_boot_dividers(io.registers).is_some();
+                                    if field!(io, rail).lower_now(override_uv, low_clocks, allow_hbm) {
                                         pg500_change_rail(&mut io, b, 0);
                                     }
                                 }
@@ -2763,11 +2773,20 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     if let Some(b) = board.as_ref() {
                                         let mut tick_io = PmuIo { registers: regs, parts: unsafe { &mut *parts_ptr } };
                                         let rail = field!(tick_io, rail);
+                                        // Count this tick toward the dwell before any rail change
+                                        // in it. A raise below restarts the count at zero, so the
+                                        // same tick can never also lift the clock ceiling.
+                                        let transport = field!(tick_io, transport);
+                                        rail.settle(
+                                            b,
+                                            Pwm::read(tick_io.registers, b),
+                                            allow_hbm && hw_power_mw.is_some()
+                                                && transport.is_ready() && !transport.has_failed(),
+                                        );
                                         let safe_clocks = applied_gpc_ndiv <= 172 && !restore_pending
                                             && pg500_boot_dividers(tick_io.registers).is_some();
-                                        if safe_clocks && rail.can_raise(b, requested_uv) && !hbm.inhibited() && ecc.sample.valid
-                                            && new_gpc > 172 && allow_hbm
-                                        {
+                                        let supervised = allow_hbm && !hbm.inhibited() && ecc.sample.valid;
+                                        if rail.serve_now(b, requested_uv, safe_clocks, supervised) {
                                             pg500_change_rail(&mut tick_io, b, requested_uv);
                                             stamp = crate::clock::LinuxClock.monotonic_ns();
                                             hw_power_mw = sample_power(tick_io.registers, false);
@@ -2805,7 +2824,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             saved,
                                         } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0_profile(
                                             regs,
-                                            new_gpc, pg500,
+                                            new_gpc, pg500, p0_restore.map(|saved| saved.orig_ndiv),
                                             |us| unsafe { nv_rs_os_busy_us(us) },
                                         ) {
                                             applied_gpc_ndiv = new_gpc;
@@ -2827,16 +2846,16 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                     // A failed step must retain the original restore record.
                                     // Verify the actual request latch before allowing HBM to rise.
-                                    if pg500 && new_gpc != 0 && p0_restore.is_some()
-                                        && !pg500_latched(regs, new_gpc)
+                                    if pg500 && new_gpc != 0
+                                        && p0_restore.is_some_and(|saved| !pg500_latched(regs, new_gpc, saved.orig_ndiv))
                                     {
                                         restore_pending = true;
                                     }
                                     if let Some(b) = board.as_ref() {
                                         let mut tick_io = PmuIo { registers: regs, parts: unsafe { &mut *parts_ptr } };
-                                        if new_gpc <= 172 && applied_gpc_ndiv == new_gpc && !restore_pending
-                                            && pg500_boot_dividers(tick_io.registers).is_some() && field!(tick_io, rail).restore_pending
-                                        {
+                                        let low_clocks = new_gpc <= 172 && applied_gpc_ndiv == new_gpc && !restore_pending
+                                            && pg500_boot_dividers(tick_io.registers).is_some();
+                                        if field!(tick_io, rail).lower_now(unsafe { nv_rs_v100_p0_volt_uv() }, low_clocks, allow_hbm) {
                                             pg500_change_rail(&mut tick_io, b, 0);
                                         }
                                     }
@@ -3811,56 +3830,66 @@ fn volt_group(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
-fn pg500_load_volt(io: &mut PmuIo<'_, '_>, board: &Board, boot: Pwm) -> u32 {
-    use pmu_volt::*;
-    let mut dev = [0; VOLT_DEVICE_ENTRY_BYTES];
-    let mut rail = [0; VOLT_RAIL_ENTRY_BYTES];
-    let mut policy = [0; VOLT_POLICY_ENTRY_BYTES];
-    let mut dh = [0; VOLT_DEVICE_HDR_BYTES];
-    let mut rh = [0; VOLT_RAIL_HDR_BYTES];
-    let mut ph = [0; VOLT_POLICY_HDR_BYTES];
-    write_volt_device_grp_hdr(&mut dh, 1);
-    write_volt_rail_grp_hdr(&mut rh, 1, 1);
-    write_volt_policy_grp_hdr(&mut ph, 1, 0);
-    if !pg500_entries(board, boot, &mut dev, &mut rail, &mut policy) {
-        return pmu_fbq::INVALID_STATE.0;
-    }
-    for (class, offset, header, entry) in [
-        (
-            CLASS_VOLT_DEVICE,
-            SS_OFF_VOLT_DEVICE_SET,
-            dh.as_slice(),
-            dev.as_slice(),
-        ),
-        (
-            CLASS_VOLT_RAIL,
-            SS_OFF_VOLT_RAIL_SET,
-            rh.as_slice(),
-            rail.as_slice(),
-        ),
-        (
-            CLASS_VOLT_POLICY,
-            SS_OFF_VOLT_POLICY_SET,
-            ph.as_slice(),
-            policy.as_slice(),
-        ),
-    ] {
-        if let Err(st) = volt_group(io, class, offset, header, entry) {
-            unsafe {
-                nv_rs_pg500_group_failure(
-                    nv_rs_pci_gpu_id(io.registers.pci_token()),
-                    class.into(),
-                    st.0,
-                );
-            }
-            return u32::MAX; // VOLT_LOAD was never issued.
+struct PgGroupIo<'a, 'b, 'c> {
+    pmu: &'a mut PmuIo<'b, 'c>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl pmu_volt::GroupIo for PgGroupIo<'_, '_, '_> {
+    fn set(&mut self, class: u8, offset: u32, header: &[u8], entry: &[u8]) -> bool {
+        let Err(st) = volt_group(self.pmu, class, offset, header, entry) else {
+            return true;
+        };
+        unsafe {
+            nv_rs_pg500_group_failure(
+                nv_rs_pci_gpu_id(self.pmu.registers.pci_token()),
+                class.into(),
+                st.0,
+            );
         }
+        false
     }
-    field!(io, transport)
-        .execute(io, &mut build_volt_load_rpc())
-        .unwrap_or_else(|st| st)
-        .0
+    fn load(&mut self) -> u32 {
+        field!(self.pmu, transport)
+            .execute(self.pmu, &mut pmu_volt::build_volt_load_rpc())
+            .unwrap_or_else(|st| st)
+            .0
+    }
+}
+
+/// Rail GET_STATUS: header and a poisoned entry out, one entry back.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pg500_rail_status(io: &mut PmuIo<'_, '_>) -> (u32, Option<pmu_volt::RailStatus>) {
+    use pmu_volt::*;
+    let mut header = [0; VOLT_RAIL_STATUS_HDR_BYTES];
+    write_volt_rail_status_grp_hdr(&mut header, 1);
+    let mut entry = [0; VOLT_RAIL_STATUS_ENTRY_BYTES];
+    for byte in entry.iter_mut() {
+        *byte = black_box(STATUS_POISON);
+    }
+    let at = SS_OFF_VOLT_RAIL_STATUS + header.len() as u32;
+    let status = pmu_fbq::Io::surface_write(io, SS_OFF_VOLT_RAIL_STATUS, &header)
+        .and_then(|()| pmu_fbq::Io::surface_write(io, at, &entry))
+        .and_then(|()| {
+            field!(io, transport).execute_with_scratch(
+                io,
+                pmu_fbq::Queue::Low,
+                &mut build_volt_rail_get_status_rpc(),
+                entry.len(),
+            )
+        })
+        .and_then(|st| {
+            if st == NvStatus::OK {
+                pmu_fbq::Io::surface_read(io, at, &mut entry)?;
+            }
+            Ok(st)
+        })
+        .unwrap_or_else(|st| st);
+    if status != NvStatus::OK {
+        return (status.0, None);
+    }
+    (0, parse_volt_rail_status_entry(&entry))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3906,6 +3935,30 @@ struct PgRailIo<'a, 'b, 'c> {
     pmu: &'a mut PmuIo<'b, 'c>,
     board: &'a Board,
     boot: Pwm,
+    target: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl PgRailIo<'_, '_, '_> {
+    fn duty(&mut self) -> u32 {
+        self.pmu.registers.read32(0x20344).unwrap_or(u32::MAX)
+    }
+    /// One line per VOLT operation. `u32::MAX` marks the two not performed.
+    fn log(&mut self, load: u32, get: u32, set: u32, target: u32, before: u32) {
+        let after = self.duty();
+        unsafe {
+            nv_rs_volt_scale_log(
+                nv_rs_pci_gpu_id(self.pmu.registers.pci_token()),
+                load,
+                get,
+                set,
+                self.boot.uv,
+                target,
+                before,
+                after,
+            );
+        }
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3913,9 +3966,45 @@ impl RailIo for PgRailIo<'_, '_, '_> {
     fn sample(&mut self) -> Option<Pwm> {
         Pwm::read(self.pmu.registers, self.board)
     }
+    fn load(&mut self, boot: Pwm) -> bool {
+        let before = self.duty();
+        let st = pmu_volt::pg500_load(&mut PgGroupIo { pmu: &mut *self.pmu }, self.board, boot);
+        self.log(st, u32::MAX, u32::MAX, self.target, before);
+        st == 0
+    }
+    fn get(&mut self) -> Option<u32> {
+        let before = self.duty();
+        let mut get = pmu_volt::build_volt_rail_get_voltage_rpc(0);
+        let st = field!(self.pmu, transport)
+            .execute(self.pmu, &mut get)
+            .unwrap_or_else(|st| st);
+        self.log(u32::MAX, st.0, u32::MAX, self.target, before);
+        (st == NvStatus::OK).then(|| pmu_volt::parse_volt_rail_get_voltage_reply(&get))
+    }
+    fn status(&mut self) -> Option<pmu_volt::RailStatus> {
+        let (st, status) = pg500_rail_status(self.pmu);
+        unsafe {
+            nv_rs_pg500_volt_status_log(
+                nv_rs_pci_gpu_id(self.pmu.registers.pci_token()),
+                st,
+                status.is_some(),
+                status.map_or(u32::MAX, |s| s.cur_uv),
+                status.map_or(0, |s| s.max_uv),
+            );
+        }
+        status
+    }
     fn set(&mut self, target: u32) -> bool {
+        let before = self.duty();
+        // On the console before the request leaves, so a hang still names it.
+        unsafe {
+            nv_rs_pg500_volt_set_log(
+                nv_rs_pci_gpu_id(self.pmu.registers.pci_token()),
+                target,
+                before,
+            );
+        }
         let io = &mut *self.pmu;
-        let before = io.registers.read32(0x20344).unwrap_or(u32::MAX);
         let rpc = field!(io, volt_rpc_buf);
         pmu_volt::encode_volt_set_voltage_rpc(
             rpc,
@@ -3929,29 +4018,19 @@ impl RailIo for PgRailIo<'_, '_, '_> {
         unsafe {
             nv_rs_os_busy_us(2_000.max(u32::from(self.board.settle_us)));
         }
-        let after = io.registers.read32(0x20344).unwrap_or(u32::MAX);
-        unsafe {
-            nv_rs_volt_scale_log(
-                nv_rs_pci_gpu_id(io.registers.pci_token()),
-                u32::MAX,
-                u32::MAX,
-                st.0,
-                self.boot.uv,
-                target,
-                before,
-                after,
-            );
-        }
+        self.log(u32::MAX, u32::MAX, st.0, target, before);
         st == NvStatus::OK
     }
 }
 
+/// Serve one rail request. The caller has the graphics clock at or below
+/// 172; this confirms all four request latches before any VOLT request.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pg500_change_rail(io: &mut PmuIo<'_, '_>, board: &Board, target: u32) {
     let rail = field!(io, rail);
     let Some(boot) = rail.boot else { return };
-    if target != 0 && (rail.inhibited || !boot.accepts(board, target) || target <= boot.uv) {
+    if target != 0 && (rail.inhibited || !boot.accepts(board, target)) {
         return;
     }
     let Some([xbar, nvd, sys, gpc]) =
@@ -3973,68 +4052,15 @@ fn pg500_change_rail(io: &mut PmuIo<'_, '_>, board: &Board, target: u32) {
         pmu: io,
         board,
         boot,
+        target,
     };
-    if target == 0 {
-        if rail.restore_pending && rail.loaded {
-            rail.restore_after_clocks(&mut hw, board, true);
-        }
-    } else {
-        if !rail.loaded {
-            if hw.sample() != Some(boot) {
-                rail.inhibited = true;
-                *field!(io, budget) = budget;
-                return;
-            }
-            rail.load_attempted = true;
-            let load_st = pg500_load_volt(hw.pmu, board, boot);
-            rail.loaded = load_st == 0;
-            let mut get = pmu_volt::build_volt_rail_get_voltage_rpc(0);
-            let get_st = if rail.loaded {
-                field!(hw.pmu, transport)
-                    .execute(hw.pmu, &mut get)
-                    .unwrap_or_else(|st| st)
-                    .0
-            } else {
-                u32::MAX
-            };
-            let after = hw.sample();
-            unsafe {
-                nv_rs_volt_scale_log(
-                    nv_rs_pci_gpu_id(hw.pmu.registers.pci_token()),
-                    load_st,
-                    get_st,
-                    u32::MAX,
-                    boot.uv,
-                    target,
-                    boot.duty,
-                    after.map_or(u32::MAX, |p| p.duty),
-                );
-            }
-            rail.inhibited = get_st != 0
-                || after != Some(boot)
-                || pmu_volt::parse_volt_rail_get_voltage_reply(&get).abs_diff(boot.uv)
-                    > board.scale_uv as u32 / boot.period;
-            // A failed load may already have touched the rail. Never report
-            // restoration on an unreadable or changed PWM without verification.
-            if rail.inhibited && after != Some(boot) {
-                rail.restore_pending = true;
-            }
-            if rail.loaded && rail.restore_pending {
-                let safe = nv_rs_core::gpu::gv100_p0_boost::pg500_boot_dividers(hw.pmu.registers)
-                    .is_some();
-                rail.restore_after_clocks(&mut hw, board, safe);
-            }
-        }
-        if !rail.inhibited {
-            rail.raise(&mut hw, board, target);
-        }
-    }
+    rail.request(&mut hw, board, target);
     if rail.load_attempted {
         unsafe {
             nv_rs_pg500_rail_log(
                 nv_rs_pci_gpu_id(hw.pmu.registers.pci_token()),
                 target,
-                hw.pmu.registers.read32(0x20344).unwrap_or(u32::MAX),
+                hw.duty(),
                 rail.inhibited,
                 rail.restore_pending,
             );

@@ -17,6 +17,19 @@
 //!   2. `VOLT_RAIL` (`classId = 0x12`)
 //!   3. `VOLT_POLICY` (`classId = 0x14`)
 //!   4. `VOLT_LOAD` (`unit = 0x0e, func = 3`)
+//!
+//! PG500 facts read from the signed PMU image (decoded code-file offsets):
+//! - `0x244e4`: function 0 takes the class at request `+0x10` and the command at `+0x11`
+//!   (0 SET, 1 GET_STATUS); `0x177f9` picks the handler from the class table.
+//! - `0x25df7`: the rail SET runs `voltRailsDynamicUpdate(0)` (`0x246d9`) only when the
+//!   group already has objects. That update is the one writer of the rail ceiling at
+//!   object `+0x3c` (`0x2497e`), and it stores `0xffffffff` when the five limit indices are
+//!   invalid. `VOLT_LOAD` (`0x242f5`) does not call it, so the rail group is sent twice.
+//! - `0x255fe..0x25612`: a SET target above the rail ceiling is replaced by the ceiling.
+//! - `0x228ce..0x228e6`: the device rounds, then clamps to its own minimum and maximum
+//!   immediately before the PWM is programmed.
+//! - `0x24e8c`: rail GET_STATUS, header `0x10`, entry `0x60`, super-surface `0x1e6da0`.
+//!   `0x24a9a..0x24af6` fills the entry: `+0x0c` and `+0x10` current µV, `+0x20` ceiling.
 use crate::gpu::pmu_pmgr::write_boardobjgrp_e32_header;
 
 /// `RM_PMU_UNIT_VOLT` (`0x0e`).
@@ -47,6 +60,19 @@ pub const SS_OFF_VOLT_RAIL_SET: u32 = 0x001e_5770;
 pub const SS_SIZE_VOLT_RAIL_SET: u32 = 0x0a20;
 pub const VOLT_RAIL_HDR_BYTES: usize = 0x20;
 pub const VOLT_RAIL_ENTRY_BYTES: usize = 0x50;
+
+/// `VOLT_RAIL` `GET_STATUS` region (signed PMU `0x24e8c`).
+pub const SS_OFF_VOLT_RAIL_STATUS: u32 = 0x001e_6da0;
+pub const VOLT_RAIL_STATUS_HDR_BYTES: usize = 0x10;
+pub const VOLT_RAIL_STATUS_ENTRY_BYTES: usize = 0x60;
+
+/// `BOARDOBJ_GRP_CMD` command byte at request `+0x11`.
+pub const GRP_CMD_SET: u8 = 0;
+pub const GRP_CMD_GET_STATUS: u8 = 1;
+/// The one rail object type the PG500 firmware constructs (`0x25d80`).
+pub const PG500_RAIL_TYPE: u8 = 2;
+/// `NV2080_CTRL_BOARDOBJ_IDX_INVALID`.
+pub const IDX_INVALID: u8 = 0xff;
 
 /// Exact RPC buffer sizes from 580.178.04.
 pub const RPC_SIZE_BOARDOBJGRP_CMD: usize = 0x14;
@@ -294,6 +320,18 @@ pub fn write_volt_policy_single_rail_entry(buf: &mut [u8; VOLT_POLICY_ENTRY_BYTE
     buf[0x04] = rail_idx;
 }
 
+/// Device limits sent to the firmware: the attachment's boot voltage up to
+/// the PG500 ceiling, inside the ROM range. The firmware applies them to
+/// every request after its own rail arithmetic, so neither a zero rail
+/// ceiling nor a wrong host request can leave this window.
+pub fn pg500_device_cage(b: &super::pg500_rom::Board, boot_uv: u32) -> Option<(u32, u32)> {
+    let max = super::pg500_volt::MAX_UV;
+    if boot_uv < b.min_uv || boot_uv > max || b.max_uv < boot_uv {
+        return None;
+    }
+    Some((boot_uv, max.min(b.max_uv)))
+}
+
 /// Signed GV100 CMD_SET entry serializers (group dispatch at _nv017934rm,
 /// vtable +0x10). The legacy +0x08 object views have different layouts.
 pub fn pg500_entries(
@@ -306,11 +344,14 @@ pub fn pg500_entries(
     if super::pg500_volt::Pwm::decode(b, boot.period, boot.duty) != Some(boot) {
         return false;
     }
+    let Some((floor, ceiling)) = pg500_device_cage(b, boot.uv) else {
+        return false;
+    };
     // Caller supplies zero-initialized buffers. _nv060674rm / _nv016576rm.
     dev[0] = 3;
     dev[8..12].copy_from_slice(&u32::from(b.settle_us).to_le_bytes());
-    dev[12..16].copy_from_slice(&b.min_uv.to_le_bytes());
-    dev[16..20].copy_from_slice(&b.max_uv.to_le_bytes());
+    dev[12..16].copy_from_slice(&floor.to_le_bytes());
+    dev[16..20].copy_from_slice(&ceiling.to_le_bytes());
     dev[20..24].copy_from_slice(&(b.scale_uv as u32 / boot.period).to_le_bytes());
     dev[0x1c..0x20].copy_from_slice(&boot.period.to_le_bytes());
     dev[0x20..0x24].copy_from_slice(&b.base_uv.to_le_bytes());
@@ -320,13 +361,15 @@ pub fn pg500_entries(
 
     // _nv060754rm. Firmware accepts type 2 on this path. The explicit
     // client owns only the default PWM device and has no VFE objects.
-    rail[0] = 2;
+    rail[0] = PG500_RAIL_TYPE;
     rail[6..16].fill(0xff);
+    rail[0x10] = IDX_INVALID; // Index into a non-VOLT group (0x25967). None is loaded.
     rail[0x11] = 0; // Boot device index consumed by VOLT_LOAD.
-    rail[0x13] = 0xff;
+    rail[0x12] = IDX_INVALID;
+    rail[0x13] = IDX_INVALID;
     rail[0x18] = 1;
     rail[0x38..0x3c].copy_from_slice(&boot.uv.to_le_bytes());
-    rail[0x3c] = 1; // LOGIC
+    rail[0x3d] = 1; // LOGIC. The constructor reads +0x3d and never +0x3c.
 
     // _nv016625rm. Index zero is the LOGIC rail. Firmware reads the
     // delay and the two step sizes from +8, +0xc and +0x10.
@@ -337,6 +380,103 @@ pub fn pg500_entries(
     true
 }
 
+/// The requests of one PG500 VOLT load.
+pub trait GroupIo {
+    /// Write `header` then `entry` at `offset` and send the class SET.
+    fn set(&mut self, class: u8, offset: u32, header: &[u8], entry: &[u8]) -> bool;
+    /// Send `VOLT_LOAD` and return its status.
+    fn load(&mut self) -> u32;
+}
+
+/// Status of a load whose groups were refused before `VOLT_LOAD` was sent.
+pub const LOAD_NOT_ISSUED: u32 = u32::MAX;
+/// Status of a load refused before any request, for an unusable boot PWM.
+pub const LOAD_BAD_BOOT: u32 = 0x40;
+
+/// Device, rail, rail, policy, then `VOLT_LOAD`. The first rail SET builds
+/// the object and the second one makes the firmware write its ceiling.
+pub fn pg500_load(
+    io: &mut impl GroupIo,
+    board: &super::pg500_rom::Board,
+    boot: super::pg500_volt::Pwm,
+) -> u32 {
+    let mut dev = [0; VOLT_DEVICE_ENTRY_BYTES];
+    let mut rail = [0; VOLT_RAIL_ENTRY_BYTES];
+    let mut policy = [0; VOLT_POLICY_ENTRY_BYTES];
+    let mut dh = [0; VOLT_DEVICE_HDR_BYTES];
+    let mut rh = [0; VOLT_RAIL_HDR_BYTES];
+    let mut ph = [0; VOLT_POLICY_HDR_BYTES];
+    write_volt_device_grp_hdr(&mut dh, 1);
+    write_volt_rail_grp_hdr(&mut rh, 1, 1);
+    write_volt_policy_grp_hdr(&mut ph, 1, 0);
+    if !pg500_entries(board, boot, &mut dev, &mut rail, &mut policy) {
+        return LOAD_BAD_BOOT;
+    }
+    let sent = io.set(CLASS_VOLT_DEVICE, SS_OFF_VOLT_DEVICE_SET, &dh, &dev)
+        && io.set(CLASS_VOLT_RAIL, SS_OFF_VOLT_RAIL_SET, &rh, &rail)
+        && io.set(CLASS_VOLT_RAIL, SS_OFF_VOLT_RAIL_SET, &rh, &rail)
+        && io.set(CLASS_VOLT_POLICY, SS_OFF_VOLT_POLICY_SET, &ph, &policy);
+    if sent {
+        io.load()
+    } else {
+        LOAD_NOT_ISSUED
+    }
+}
+
+/// Builds the rail `GET_STATUS` request. Its scratch must hold one entry.
+pub fn build_volt_rail_get_status_rpc() -> [u8; RPC_SIZE_BOARDOBJGRP_CMD] {
+    let mut rpc = build_volt_boardobjgrp_set_rpc(CLASS_VOLT_RAIL);
+    rpc[0x11] = GRP_CMD_GET_STATUS;
+    rpc
+}
+
+/// Header the host writes at `SS_OFF_VOLT_RAIL_STATUS` before the request.
+/// The firmware reads the object mask at `+8` (`0x17a46`).
+pub fn write_volt_rail_status_grp_hdr(buf: &mut [u8; VOLT_RAIL_STATUS_HDR_BYTES], obj_mask: u32) {
+    let zero = core::hint::black_box(0u8);
+    for b in buf.iter_mut() {
+        *b = core::hint::black_box(zero);
+    }
+    let slots = (32 - obj_mask.leading_zeros()) as u8;
+    write_boardobjgrp_e32_header(buf, CLASS_VOLT_RAIL, slots, obj_mask);
+}
+
+/// Byte the host stores over the status entry before the request, so that an
+/// entry the firmware did not rewrite cannot parse.
+pub const STATUS_POISON: u8 = 0xa5;
+
+/// What the firmware holds for the LOGIC rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RailStatus {
+    /// Voltage the firmware believes the rail is at.
+    pub cur_uv: u32,
+    /// Ceiling the firmware applies to every SET target.
+    pub max_uv: u32,
+}
+
+/// Reads one rail status entry. The firmware clears the entry, stores the
+/// object type at `+0`, the current voltage at both `+0x0c` and `+0x10`, and
+/// leaves `+0x30`, `+0x34` and `+0x3c` zero. Anything else is not a reply.
+pub fn parse_volt_rail_status_entry(
+    entry: &[u8; VOLT_RAIL_STATUS_ENTRY_BYTES],
+) -> Option<RailStatus> {
+    let word =
+        |at: usize| u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]]);
+    let cur_uv = word(0x10);
+    if entry[0] != PG500_RAIL_TYPE
+        || word(0x0c) != cur_uv
+        || word(0x30) != 0
+        || entry[0x34] != 0
+        || word(0x3c) != 0
+    {
+        return None;
+    }
+    Some(RailStatus {
+        cur_uv,
+        max_uv: word(0x20),
+    })
+}
+
 /// Builds a `RM_PMU_UNIT_VOLT` `BOARDOBJ_GRP_CMD` RPC (`_nv012207rm`, `0x14` bytes).
 pub fn build_volt_boardobjgrp_set_rpc(class_id: u8) -> [u8; RPC_SIZE_BOARDOBJGRP_CMD] {
     let mut rpc = [0u8; RPC_SIZE_BOARDOBJGRP_CMD];
@@ -344,7 +484,7 @@ pub fn build_volt_boardobjgrp_set_rpc(class_id: u8) -> [u8; RPC_SIZE_BOARDOBJGRP
     rpc[1] = UNIT_VOLT;
     rpc[2] = FUNC_BOARDOBJ_GRP_CMD;
     rpc[0x10] = class_id;
-    rpc[0x11] = 0x00; // bCopyOut = false (CMD_SET)
+    rpc[0x11] = GRP_CMD_SET;
     rpc
 }
 
