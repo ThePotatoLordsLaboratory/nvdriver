@@ -96,7 +96,7 @@ pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
         let d = (ndiv - 190) as u32;
         950_000 + (d * 65_000) / 14
     };
-    // Round to 5,000 uV (5 mV) PWM step resolution matching VBIOS P[20].
+    // Round this legacy profile to its 5 mV request increment.
     let rounded = ((uv + 2_500) / 5_000) * 5_000;
     clamp_safe_volt_uv(rounded)
 }
@@ -124,7 +124,7 @@ pub const fn next_volt_step_uv(current_uv: u32, target_uv: u32) -> u32 {
     }
 }
 
-/// Parsed VBIOS `BIT 'P'` `P[20]` `VOLT_DEVICE` entry (v1.0).
+/// Historical SXM2 profile used by the 28-byte table fixture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosVoltDevice {
     pub index: u8,
@@ -135,7 +135,7 @@ pub struct VbiosVoltDevice {
     pub max_uv: u32,
 }
 
-/// Parses active `VOLT_DEVICE` entries from VBIOS `BIT 'P'` `P[20]` (v1.0, `esz = 28`).
+/// Parses the legacy 28-byte SXM2 profile. PG500's 24-byte PWM transfer is decoded in `pg500_rom`.
 pub fn parse_vbios_volt_devices(table: &[u8], out: &mut [VbiosVoltDevice; 4]) -> usize {
     if table.len() < 4 || (table[0] & 0xf0) != 0x10 {
         return 0;
@@ -143,7 +143,7 @@ pub fn parse_vbios_volt_devices(table: &[u8], out: &mut [VbiosVoltDevice; 4]) ->
     let hsz = usize::from(table[1]);
     let esz = usize::from(table[2]);
     let ecnt = usize::from(table[3]);
-    if esz < 24 || hsz > table.len() {
+    if esz != 28 || hsz < 4 || hsz > table.len() {
         return 0;
     }
     let mut n = 0usize;
@@ -156,12 +156,7 @@ pub fn parse_vbios_volt_devices(table: &[u8], out: &mut [VbiosVoltDevice; 4]) ->
         if dev_type == 0 || dev_type == 0xff {
             continue;
         }
-        // On GV100 P[20] (28-byte entry): step_uv is at +24..+26 (`0x1388` = 5,000 uV).
-        let step_uv = if esz >= 26 {
-            u32::from(u16::from_le_bytes([e[24], e[25]]))
-        } else {
-            5_000
-        };
+        let step_uv = u32::from(u16::from_le_bytes([e[24], e[25]]));
         out[n] = VbiosVoltDevice {
             index: idx as u8,
             dev_type,
@@ -373,7 +368,11 @@ pub struct BitPerfTables {
 impl BitPerfTables {
     /// BIT P v2 uses 32-bit logical pointers. Clock programs belong to BIT C.
     pub fn parse_bit_p_token(token: &[u8]) -> Option<Self> {
-        let ptr = |off: usize| Some(u32::from_le_bytes(token.get(off..off+4)?.try_into().ok()?));
+        let ptr = |off: usize| {
+            Some(u32::from_le_bytes(
+                token.get(off..off + 4)?.try_into().ok()?,
+            ))
+        };
         Some(Self {
             pstate_ptr: ptr(0)?,
             continuous_virtual_binning_ptr: ptr(0x20)?,
@@ -477,7 +476,7 @@ mod tests {
 
     #[test]
     fn parses_live_v100_sxm2_volt_device_fixture() {
-        // Exact header + 2 active entries from 0000:1a:00.0 PROM 0x348a8 (BIT P[20]).
+        // Historical SXM2 profile header with two active records.
         let mut tbl = [0u8; 10 + 4 * 28];
         tbl[..10].copy_from_slice(&[0x10, 0x0a, 0x1c, 0x04, 0xff, 0xff, 0x01, 0xe0, 0x01, 0x00]);
         let e0 = 10;

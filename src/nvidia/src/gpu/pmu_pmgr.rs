@@ -94,6 +94,18 @@ pub struct PwrChannelReading {
     pub curr_avg_ma: u32,
 }
 
+/// INA3221 shunt LSB = 40 µV, bus LSB = 8 mV. The PG500 resistance
+/// field is milliohms in unsigned 8.8 format. Preserve signed lane current
+/// until the TGP relation has been summed; an invalid bus code has no power.
+pub fn ina_lane_mw(shunt_word: u16, bus_word: u16, resistance_q8: u16) -> Option<i64> {
+    if resistance_q8 == 0 || resistance_q8 >= 0xff00 || bus_word & 0x8000 != 0 {
+        return None;
+    }
+    let shunt_uv = i64::from((shunt_word as i16) >> 3) * 40;
+    let bus_mv = i64::from(bus_word >> 3) * 8;
+    Some(shunt_uv * bus_mv * 256 / (1000 * i64::from(resistance_q8)))
+}
+
 /// Parses active `PWR_DEVICE` entries from a VBIOS `BIT 'P'` `P[10]` table (v2.0).
 pub fn parse_vbios_pwr_devices(table: &[u8], out: &mut [VbiosPwrDevice; 8]) -> usize {
     if table.len() < 4 || table[0] < 0x20 {

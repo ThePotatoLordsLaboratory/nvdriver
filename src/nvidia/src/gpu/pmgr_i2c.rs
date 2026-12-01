@@ -157,7 +157,9 @@ pub fn i2c_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
 
     wait_idle(regs, cntl_reg, &mut delay_us)?;
     let override_state = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
-    if is_bad_read(override_state) { return Err(I2cError::BusError); }
+    if is_bad_read(override_state) {
+        return Err(I2cError::BusError);
+    }
     if override_state & (OVERRIDE_SIGNALS_ENABLE | OVERRIDE_PMU) != 0 {
         return Err(I2cError::BusBusy);
     }
@@ -186,7 +188,9 @@ pub fn i2c_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
     }
 
     let raw = regs.read32(data_reg).map_err(|_| I2cError::BusError)?;
-    if is_bad_read(raw) { return Err(I2cError::BusError); }
+    if is_bad_read(raw) {
+        return Err(I2cError::BusError);
+    }
     let msb = (raw & 0xff) as u16;
     let lsb = ((raw >> 8) & 0xff) as u16;
     Ok((msb << 8) | lsb)
@@ -216,31 +220,57 @@ pub struct Ina3221Reading {
 
 /// Compute the ROM's unity-weight TGP relation in mW from signed 40 µV and
 /// unsigned 8 mV codes and an 8.8 fixed-point resistance in milliohms.
-pub fn pg500_power(board: &super::pg500_rom::Board,
-    mut read: impl FnMut(u8,u8) -> Result<u16,I2cError>) -> Result<u32,(u8,u8,I2cError)> {
+pub fn pg500_power(
+    board: &super::pg500_rom::Board,
+    mut read: impl FnMut(u8, u8) -> Result<u16, I2cError>,
+) -> Result<u32, (u8, u8, I2cError)> {
     let mut total = 0i64;
     for (i, monitor) in board.monitors.iter().enumerate() {
-        let addr=monitor.addr;
-        let mut reg=|r| read(addr,r).map_err(|e|(addr,r,e));
-        for (r,want) in [(INA3221_REG_MFG_ID,INA3221_MFG_ID_TI),(INA3221_REG_DIE_ID,INA3221_DIE_ID_3221)] {
-            if reg(r)? != want {return Err((addr,r,I2cError::IdentityMismatch));}
-        }
-        let mut ready = false;
-        for &(dev,lane) in &board.inputs {
-            if usize::from(dev)!=i {continue;}
-            if !ready {
-                if reg(0x0f)? & 1 == 0 {return Err((addr,0x0f,I2cError::StaleConversion));}
-                ready=true;
+        let addr = monitor.addr;
+        let mut reg = |r| read(addr, r).map_err(|e| (addr, r, e));
+        for (r, want) in [
+            (INA3221_REG_MFG_ID, INA3221_MFG_ID_TI),
+            (INA3221_REG_DIE_ID, INA3221_DIE_ID_3221),
+        ] {
+            if reg(r)? != want {
+                return Err((addr, r, I2cError::IdentityMismatch));
             }
-            let shunt=*monitor.shunt_q8.get(usize::from(lane)).filter(|v|**v!=0)
-                .ok_or((addr,0,I2cError::InvalidSample))?;
-            let r=1+2*lane;
-            let shunt_code=i64::from((reg(r)? as i16)>>3);
-            let bus_code=i64::from(reg(r+1)?>>3);
-            total += shunt_code * 40 * bus_code * 8 * 256 / (1000*i64::from(shunt));
+        }
+        let mut config = None;
+        for &(dev, lane) in &board.inputs {
+            if usize::from(dev) != i {
+                continue;
+            }
+            let cfg = match config {
+                Some(cfg) => cfg,
+                None => {
+                    let cfg = reg(INA3221_REG_CONFIG)?;
+                    if reg(0x0f)? & 1 == 0 {
+                        return Err((addr, 0x0f, I2cError::StaleConversion));
+                    }
+                    config = Some(cfg);
+                    cfg
+                }
+            };
+            if lane >= 3 || cfg & 7 != 7 || cfg & (1 << (14 - lane)) == 0 {
+                return Err((addr, INA3221_REG_CONFIG, I2cError::StaleConversion));
+            }
+            let shunt = *monitor
+                .shunt_q8
+                .get(usize::from(lane))
+                .filter(|v| **v != 0)
+                .ok_or((addr, 0, I2cError::InvalidSample))?;
+            let r = 1 + 2 * lane;
+            let shunt_word = reg(r)?;
+            let bus_word = reg(r + 1)?;
+            total += super::pmu_pmgr::ina_lane_mw(shunt_word, bus_word, shunt).ok_or((
+                addr,
+                r,
+                I2cError::InvalidSample,
+            ))?;
         }
     }
-    u32::try_from(total).map_err(|_|(0,0,I2cError::InvalidSample))
+    u32::try_from(total).map_err(|_| (0, 0, I2cError::InvalidSample))
 }
 
 /// Standard-mode (~100 kHz) I2C bit-bang half-period delay (5 us).
@@ -352,6 +382,7 @@ fn bb_read_byte<R: RegisterIo, D: FnMut(u32)>(
     bb_set(regs, ovr_reg, false, ack_sda, delay_us)?;
     bb_set(regs, ovr_reg, true, ack_sda, delay_us)?;
     bb_wait_scl_high(regs, ovr_reg, delay_us)?;
+    bb_set(regs, ovr_reg, false, ack_sda, delay_us)?;
     bb_set(regs, ovr_reg, false, true, delay_us)?;
     Ok(val)
 }
@@ -382,6 +413,95 @@ pub fn i2c_bitbang_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
     })();
     let _ = bb_stop(regs, ovr_reg, &mut delay_us);
     res
+}
+
+/// PG500 transactions preserve the saved pad controls. Only the low three
+/// output/override bits may change. Never take a port with an active controller
+/// or a PMU owner. The status alone cannot identify the board's pad mux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ProbeStage {
+    Validate,
+    Idle,
+    Acquire,
+    Start,
+    AddressWrite,
+    Register,
+    Restart,
+    AddressRead,
+    DataHigh,
+    DataLow,
+    Stop,
+    Release,
+    Conversion,
+}
+
+pub fn pg500_read_reg<R: RegisterIo>(
+    regs: &mut R,
+    port: u32,
+    addr: u8,
+    reg: u8,
+    mut delay: impl FnMut(u32),
+) -> Result<u16, (ProbeStage, I2cError)> {
+    use ProbeStage::*;
+    let ovr = port_reg(port, OFF_OVERRIDE).ok_or((Validate, I2cError::InvalidPort))?;
+    let ctrl = port_reg(port, OFF_CNTL).ok_or((Validate, I2cError::InvalidPort))?;
+    wait_idle(regs, ctrl, &mut delay).map_err(|e| (Idle, e))?;
+    let saved = regs
+        .read32(ovr)
+        .map_err(|_| (Acquire, I2cError::BusError))?;
+    if is_bad_read(saved) {
+        return Err((Acquire, I2cError::BusError));
+    }
+    if saved & (OVERRIDE_PMU | OVERRIDE_SIGNALS_ENABLE) != 0
+        || saved & OVERRIDE_IDLE_HIGH != OVERRIDE_IDLE_HIGH
+    {
+        return Err((Acquire, I2cError::BusBusy));
+    }
+    struct Pad<'a, R> {
+        regs: &'a mut R,
+        saved: u32,
+    }
+    impl<R: RegisterIo> RegisterIo for Pad<'_, R> {
+        fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            self.regs.read32(offset).and_then(|v| {
+                if is_bad_read(v) {
+                    Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT)
+                } else {
+                    Ok(v)
+                }
+            })
+        }
+        fn write32(&mut self, offset: u32, v: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            self.regs.write32(offset, (self.saved & !7) | (v & 7))
+        }
+    }
+    let mut pad = Pad { regs, saved };
+    let result = (|| {
+        bb_start(&mut pad, ovr, &mut delay).map_err(|e| (Start, e))?;
+        bb_write_byte(&mut pad, ovr, addr << 1, &mut delay).map_err(|e| (AddressWrite, e))?;
+        bb_write_byte(&mut pad, ovr, reg, &mut delay).map_err(|e| (Register, e))?;
+        bb_start(&mut pad, ovr, &mut delay).map_err(|e| (Restart, e))?;
+        bb_write_byte(&mut pad, ovr, (addr << 1) | 1, &mut delay).map_err(|e| (AddressRead, e))?;
+        let hi = bb_read_byte(&mut pad, ovr, true, &mut delay).map_err(|e| (DataHigh, e))?;
+        let lo = bb_read_byte(&mut pad, ovr, false, &mut delay).map_err(|e| (DataLow, e))?;
+        Ok(u16::from_be_bytes([hi, lo]))
+    })();
+    // Attempt a STOP even on NACK/stretch timeout and restore ownership on all exits.
+    let stop = (|| {
+        bb_set(&mut pad, ovr, false, false, &mut delay)?;
+        bb_set(&mut pad, ovr, true, false, &mut delay)?;
+        bb_wait_scl_high(&mut pad, ovr, &mut delay)?;
+        bb_set(&mut pad, ovr, true, true, &mut delay)
+    })();
+    pad.regs
+        .write32(ovr, saved)
+        .map_err(|_| (Release, I2cError::BusError))?;
+    let after = pad.read32(ovr).map_err(|_| (Release, I2cError::BusError))?;
+    if (after ^ saved) & !OVERRIDE_IDLE_HIGH != 0 {
+        return Err((Release, I2cError::BusError));
+    }
+    result.and_then(|word| stop.map(|()| word).map_err(|e| (Stop, e)))
 }
 
 /// Probes and reads a TI INA3221 on `(port, addr_7bit)` with per-channel shunt
@@ -474,6 +594,132 @@ mod tests {
         assert_eq!(port_reg(2, OFF_ADDR), Some(0x0000_d044));
         assert_eq!(port_reg(2, OFF_OVERRIDE), Some(0x0000_d054));
         assert_eq!(port_reg(10, OFF_CNTL), None);
+    }
+
+    #[test]
+    fn pg500_pad_combined_read_sends_register_and_decodes_both_bytes() {
+        struct InaBus {
+            outputs: u32,
+            phase: u8,
+            pulse: usize,
+            byte: u8,
+            addresses: [u8; 3],
+            stops: u8,
+        }
+        impl RegisterIo for InaBus {
+            fn read32(&mut self, at: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                if at == 0xd040 {
+                    return Ok(0);
+                }
+                assert_eq!(at, 0xd054);
+                let mut v = self.outputs & !OVERRIDE_IDLE_HIGH;
+                if v & OVERRIDE_SIGNALS_ENABLE == 0 {
+                    return Ok(v | OVERRIDE_IDLE_HIGH);
+                }
+                if v & OVERRIDE_SCL_OUT != 0 {
+                    v |= OVERRIDE_SCL_IN;
+                }
+                let slave_released = match (self.phase, self.pulse) {
+                    (1, 9 | 18) | (2, 9) => false,
+                    (2, 10..=17) => (0x54 >> (17 - self.pulse)) & 1 != 0,
+                    (2, 19..=26) => (0x49 >> (26 - self.pulse)) & 1 != 0,
+                    _ => true,
+                };
+                if slave_released && v & OVERRIDE_SDA_OUT != 0 {
+                    v |= OVERRIDE_SDA_IN;
+                }
+                Ok(v)
+            }
+            fn write32(&mut self, _: u32, v: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                let old = self.outputs & 3;
+                let new = v & 3;
+                self.outputs = v;
+                if v & OVERRIDE_SIGNALS_ENABLE == 0 {
+                    return Ok(());
+                }
+                if old == 3 && new == 1 {
+                    self.phase += 1;
+                    self.pulse = 0;
+                    self.byte = 0;
+                }
+                if old == 1 && new == 3 {
+                    self.stops += 1;
+                }
+                if old & 1 == 0 && new & 1 != 0 && self.phase != 0 {
+                    self.pulse += 1;
+                    if self.phase == 1 || self.pulse <= 8 {
+                        if self.pulse % 9 != 0 {
+                            self.byte = (self.byte << 1) | ((new >> 1) as u8);
+                        }
+                        match (self.phase, self.pulse) {
+                            (1, 8) => self.addresses[0] = self.byte,
+                            (1, 17) => self.addresses[1] = self.byte,
+                            (2, 8) => self.addresses[2] = self.byte,
+                            _ => {}
+                        }
+                    }
+                    if self.phase == 2 && self.pulse == 18 {
+                        assert_eq!(new & 2, 0);
+                    }
+                    if self.phase == 2 && self.pulse == 27 {
+                        assert_ne!(new & 2, 0);
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut bus = InaBus {
+            outputs: 0x800,
+            phase: 0,
+            pulse: 0,
+            byte: 0,
+            addresses: [0; 3],
+            stops: 0,
+        };
+        assert_eq!(pg500_read_reg(&mut bus, 2, 0x40, 0xfe, |_| {}), Ok(0x5449));
+        assert_eq!(bus.addresses, [0x80, 0xfe, 0x81]);
+        assert_eq!(bus.stops, 1);
+        assert_eq!(bus.outputs & !OVERRIDE_IDLE_HIGH, 0x800);
+    }
+
+    #[test]
+    fn pg500_does_not_take_owned_port_and_restores_original_pad_after_nack() {
+        struct Port {
+            pad: u32,
+            writes: usize,
+        }
+        impl RegisterIo for Port {
+            fn read32(&mut self, at: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                match at {
+                    0xd040 => Ok(0),
+                    0xd054 => Ok(self.pad | OVERRIDE_IDLE_HIGH),
+                    _ => panic!("wrong port"),
+                }
+            }
+            fn write32(&mut self, at: u32, v: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                assert_eq!(at, 0xd054);
+                assert_eq!(v & 0x800, 0x800);
+                self.pad = v;
+                self.writes += 1;
+                Ok(())
+            }
+        }
+        let mut bus = Port {
+            pad: 0x800 | OVERRIDE_PMU,
+            writes: 0,
+        };
+        assert_eq!(
+            pg500_read_reg(&mut bus, 2, 0x40, 0xfe, |_| {}),
+            Err((ProbeStage::Acquire, I2cError::BusBusy))
+        );
+        assert_eq!(bus.writes, 0);
+        bus.pad = 0x800 | OVERRIDE_IDLE_HIGH;
+        assert_eq!(
+            pg500_read_reg(&mut bus, 2, 0x40, 0xfe, |_| {}),
+            Err((ProbeStage::AddressWrite, I2cError::NoAck))
+        );
+        assert_eq!(bus.pad, 0x800 | OVERRIDE_IDLE_HIGH);
+        assert!(bus.writes > 2);
     }
 
     #[test]
