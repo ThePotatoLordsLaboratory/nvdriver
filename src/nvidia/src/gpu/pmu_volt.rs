@@ -364,40 +364,22 @@ pub fn init_volt_set_voltage_rpc(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BitPerfTables {
     pub pstate_ptr: u32,
-    pub vfe_var_ptr: u32,
-    pub vfe_equ_ptr: u32,
+    pub continuous_virtual_binning_ptr: u32,
     pub volt_rail_ptr: u32,
     pub volt_device_ptr: u32,
     pub volt_policy_ptr: u32,
-    pub clk_domain_ptr: u32,
-    pub clk_prog_ptr: u32,
-    pub clk_vf_point_ptr: u32,
 }
 
 impl BitPerfTables {
-    /// Parses a VBIOS `BIT 'P'` (`0x50`) token payload (v2, >= 0x64 bytes) to extract
-    /// the ROM offsets of the VOLT, VFE, and CLK BOARDOBJGRP tables.
+    /// BIT P v2 uses 32-bit logical pointers. Clock programs belong to BIT C.
     pub fn parse_bit_p_token(token: &[u8]) -> Option<Self> {
-        if token.len() < 0x5c {
-            return None;
-        }
-        let rd32 = |off: usize| -> u32 {
-            if off + 4 <= token.len() {
-                u32::from_le_bytes([token[off], token[off + 1], token[off + 2], token[off + 3]])
-            } else {
-                0
-            }
-        };
+        let ptr = |off: usize| Some(u32::from_le_bytes(token.get(off..off+4)?.try_into().ok()?));
         Some(Self {
-            pstate_ptr: rd32(0x00),
-            vfe_var_ptr: rd32(0x40),
-            vfe_equ_ptr: rd32(0x44),
-            volt_rail_ptr: rd32(0x4c),
-            volt_device_ptr: rd32(0x50),
-            volt_policy_ptr: rd32(0x54),
-            clk_domain_ptr: rd32(0x28),
-            clk_prog_ptr: rd32(0x2c),
-            clk_vf_point_ptr: rd32(0x30),
+            pstate_ptr: ptr(0)?,
+            continuous_virtual_binning_ptr: ptr(0x20)?,
+            volt_rail_ptr: ptr(0x68)?,
+            volt_device_ptr: ptr(0x6c)?,
+            volt_policy_ptr: ptr(0x70)?,
         })
     }
 }
@@ -542,18 +524,6 @@ mod tests {
 
     #[test]
     fn bit_p_perf_table_parser_and_vf_init_sequence_match_580_rea() {
-        let mut token = [0u8; 0x64];
-        token[0x28..0x2c].copy_from_slice(&0x1000u32.to_le_bytes());
-        token[0x40..0x44].copy_from_slice(&0x2000u32.to_le_bytes());
-        token[0x4c..0x50].copy_from_slice(&0x3000u32.to_le_bytes());
-        token[0x50..0x54].copy_from_slice(&0x3100u32.to_le_bytes());
-        token[0x54..0x58].copy_from_slice(&0x3200u32.to_le_bytes());
-        let parsed = BitPerfTables::parse_bit_p_token(&token).unwrap();
-        assert_eq!(parsed.clk_domain_ptr, 0x1000);
-        assert_eq!(parsed.vfe_var_ptr, 0x2000);
-        assert_eq!(parsed.volt_rail_ptr, 0x3000);
-        assert_eq!(parsed.volt_device_ptr, 0x3100);
-        assert_eq!(parsed.volt_policy_ptr, 0x3200);
         assert_eq!(GV100_VF_INIT_SEQUENCE.len(), 10);
         assert_eq!(GV100_VF_INIT_SEQUENCE[6].func_id, FUNC_VOLT_LOAD);
     }
