@@ -1682,6 +1682,94 @@ fn nvml_client_escapes_and_rm_controls() {
 }
 
 #[test]
+fn nvml_dram_controls_reach_the_device_snapshot_through_rm_escape() {
+    use super::{channel_tests::RecordingEngine, memory::NoOs};
+    use crate::gpu::gv100_ecc::Sample;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, sub) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let (rc, fb) = alloc(&mut node, &who, sub, 0xc3e1, &[]);
+    assert_eq!(rc, 0);
+    let mut engine = RecordingEngine::default();
+    let sample = engine.ecc.insert(Sample::default());
+    sample.valid = true;
+    sample.lanes[12] = [137, 0];
+    sample.dram_corrected_total = 137;
+    let mut issue = |engine: &mut RecordingEngine, obj: u32, cmd: u32, params: &mut [u8]| {
+        let mut top = [0; 32];
+        top[..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&obj.to_le_bytes());
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        assert!(matches!(node.prepare(&call, &mut top), Step::Copy { .. }));
+        assert_eq!(
+            node.execute_full(
+                &mut NoOs,
+                engine,
+                &call,
+                &mut top,
+                params,
+                &mut [],
+                &mut UserWrites::default()
+            ),
+            0
+        );
+        word(&top, 28)
+    };
+    let mut detail = [0; 56];
+    detail[0] = 9;
+    detail[4] = 6;
+    assert_eq!(
+        issue(
+            &mut engine,
+            sub,
+            CMD_ECC_GET_DETAILED_ERROR_COUNTS,
+            &mut detail
+        ),
+        status::OK.0
+    );
+    assert_eq!(
+        (detail[16], word(&detail, 24), word(&detail, 40)),
+        (1, 137, 0)
+    );
+    let mut counts = std::vec![0;1552];
+    assert_eq!(
+        issue(&mut engine, fb, CMD_FB_ECC_GET_ERRORS, &mut counts),
+        status::OK.0
+    );
+    assert_eq!(
+        (word(&counts, 0x58 + 6 * 96), word(&counts, 0x50 + 6 * 96)),
+        (137, 0)
+    );
+    engine.ecc.as_mut().unwrap().valid = false;
+    assert_eq!(
+        issue(&mut engine, fb, CMD_FB_ECC_GET_ERRORS, &mut counts),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        issue(
+            &mut engine,
+            sub,
+            CMD_ECC_GET_DETAILED_ERROR_COUNTS,
+            &mut detail
+        ),
+        status::NOT_SUPPORTED.0
+    );
+}
+
+#[test]
 fn pg500_identity_clock_and_limits_are_independent_of_sxm2() {
     use super::nvml_ctrl;
     let pcie = GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0);

@@ -37,6 +37,7 @@ struct nv_rs_gpu_owner {
     wait_queue_head_t runtime_wq;
     bool runtime_started;
     bool runtime_parked;
+    unsigned long runtime_tick_deadline;
     bool runtime_stop_req;
     bool runtime_gr_reset_req;
     int runtime_gr_reset_rc;
@@ -233,21 +234,28 @@ static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *pci)
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    long remaining;
     if (!owner)
         return 0;
     if (!owner->runtime_parked) {
         owner->runtime_parked = true;
+        owner->runtime_tick_deadline = jiffies + HZ;
         owner->runtime_error = 0;
         /* Release the global RM API lock while parked so additional GPUs can initialize
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
         complete(&owner->runtime_ready);
     }
+    remaining = (long)(owner->runtime_tick_deadline - jiffies);
     wait_event_timeout(owner->runtime_wq,
                        READ_ONCE(owner->runtime_stop_req) ||
                            READ_ONCE(owner->runtime_gr_reset_req) ||
                            READ_ONCE(owner->runtime_hshub_req),
-                       msecs_to_jiffies(1000));
+                       max(remaining, 0L));
+    if (!READ_ONCE(owner->runtime_stop_req) && time_after_eq(jiffies, owner->runtime_tick_deadline)) {
+        owner->runtime_tick_deadline = jiffies + HZ;
+        return 2;
+    }
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         return 1;

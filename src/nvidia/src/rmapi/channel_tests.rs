@@ -47,6 +47,7 @@ fn test_runlist(engine: u32) -> Option<u32> {
 
 /// The hardware side for tests: a log of every effect, in order.
 pub(super) struct RecordingEngine {
+    pub ecc: Option<crate::gpu::gv100_ecc::Sample>,
     pub present: bool,
     pub kernel: KernelIds,
     pub policy: RamfcPolicy,
@@ -67,6 +68,7 @@ impl Default for RecordingEngine {
     fn default() -> Self {
         Self {
             present: true,
+            ecc: None,
             kernel: KernelIds {
                 channel_blocks: 0,
                 groups: 0,
@@ -106,6 +108,10 @@ impl RecordingEngine {
 }
 
 impl Engine for RecordingEngine {
+    fn volatile_fb_ecc(&self, _gpu: u32, cmd: u32, params: &mut [u8]) -> NvStatus {
+        self.ecc.as_ref().map_or(status::NOT_SUPPORTED, |s| s.rm_control(cmd, params))
+    }
+
     fn present(&self, _: u32) -> bool {
         self.present
     }

@@ -39,6 +39,7 @@ struct nv_rs_pci {
     raw_spinlock_t pmu_dmem_irq;
     struct kref refs;
     bool removed;
+    unsigned int ecc_guard; /* One runtime writer, sticky until PCI removal. */
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
@@ -67,6 +68,17 @@ struct device *nv_rs_pci_device(struct nv_rs_pci *p)
 {
     return p ? &p->pdev->dev : NULL;
 }
+unsigned int nv_rs_pci_ecc_guard(struct nv_rs_pci *pci)
+{
+    return pci ? READ_ONCE(pci->ecc_guard) : 0;
+}
+
+void nv_rs_pci_latch_ecc_guard(struct nv_rs_pci *pci, bool quarantine)
+{
+    if (pci)
+        WRITE_ONCE(pci->ecc_guard, READ_ONCE(pci->ecc_guard) | (quarantine ? 3u : 1u));
+}
+
 void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
     return p ? (void *)p->pdev : NULL;

@@ -719,24 +719,42 @@ pub(crate) unsafe fn update_live_telemetry(
     hw_util: Option<(u32, u32)>,
     hw_power_mw: Option<u32>,
     hw_volt_uv: Option<u32>,
-    limits_mw: Option<[u32;3]>,
+    limits_mw: Option<[u32; 3]>,
 ) {
     extern "C" {
+        fn nv_rs_rmapi_node_trylock() -> i32;
+        fn nv_rs_rmapi_node_unlock();
+        fn nv_rs_hwmon_power_update(id: u32, power_mw: u32, cap_mw: u32);
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
         fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
     }
     if pci.is_null() {
         return;
     }
-    let node_ptr = RMAPI_NODE_PTR;
-    if node_ptr.is_null() {
-        return;
-    }
     let gpu_id = nv_rs_pci_gpu_id(pci);
     if gpu_id == u32::MAX {
         return;
     }
-    let node = &mut *node_ptr;
+    nv_rs_hwmon_power_update(
+        gpu_id,
+        hw_power_mw.unwrap_or(0),
+        limits_mw.map_or(0, |v| v[1]),
+    );
+    // An ioctl can wait for this runtime worker while holding the node lock.
+    // Publish power first, then skip the optional facts refresh on contention.
+    if nv_rs_rmapi_node_trylock() == 0 {
+        return;
+    }
+    struct NodeGuard;
+    impl Drop for NodeGuard {
+        fn drop(&mut self) {
+            unsafe { nv_rs_rmapi_node_unlock() };
+        }
+    }
+    let _guard = NodeGuard;
+    let Some(node) = RMAPI_NODE_PTR.as_mut() else {
+        return;
+    };
     let Some(f) = node.gpus.facts_mut(gpu_id) else {
         return;
     };
@@ -797,15 +815,15 @@ pub(crate) unsafe fn update_live_telemetry(
     }
     // A utilization-derived estimate cannot certify board power during an overclock.
     f.live_power_mw = hw_power_mw.unwrap_or(0);
-    if let Some(limits) = limits_mw { f.power_limits_mw = limits; }
+    if let Some(limits) = limits_mw {
+        f.power_limits_mw = limits;
+    }
     #[cfg(not(test))]
     {
         extern "C" {
             fn nv_rs_hwmon_update(
                 gpu_id: u32,
                 temp_c: u32,
-                power_mw: u32,
-                cap_mw: u32,
                 volt_uv: u32,
                 gpc_mhz: u32,
                 mem_mhz: u32,
@@ -816,8 +834,6 @@ pub(crate) unsafe fn update_live_telemetry(
         nv_rs_hwmon_update(
             gpu_id,
             f.temp_celsius.max(0) as u32,
-            f.live_power_mw,
-            f.power_limits_mw[1],
             f.live_volt_uv,
             f.live_gpc_khz / 1000,
             f.live_mclk_khz / 1000,

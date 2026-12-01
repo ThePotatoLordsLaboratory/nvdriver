@@ -3243,6 +3243,12 @@ impl Engine for LiveEngine {
     }
 
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
+        extern "C" {
+            fn nv_rs_pci_ecc_guard(pci: *mut c_void) -> u32;
+        }
+        if unsafe { nv_rs_pci_ecc_guard(self.pci) } & 2 != 0 {
+            return Err(status::INVALID_STATE);
+        }
         let addr = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
         self.pramin_zero(addr, 0x1000);
         self.flush_bus();
@@ -4605,7 +4611,47 @@ impl LiveEnginePool {
     }
 }
 
+/// Called with the per-device snapshot lock held. Both pointers are supplied
+/// by the hwmon adapter and remain valid for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_ecc_sysfs_fields(
+    sample: *const nv_rs_core::gpu::gv100_ecc::Sample,
+    index: u32,
+    out: *mut [u64; 5],
+) -> bool {
+    if let Some(fields) = (*sample).sysfs_fields(index) {
+        out.write(fields);
+        true
+    } else {
+        false
+    }
+}
+
 impl Engine for LiveEnginePool {
+    #[inline(never)]
+    fn volatile_fb_ecc(&self, gpu: u32, cmd: u32, params: &mut [u8]) -> NvStatus {
+        use nv_rs_core::gpu::gv100_ecc::Sample;
+        extern "C" {
+            fn nv_rs_hwmon_ecc_get(id: u32, out: *mut Sample) -> bool;
+        }
+        let mut sample = core::mem::MaybeUninit::<Sample>::uninit();
+        if self.by_gpu(gpu).is_some() && unsafe { nv_rs_hwmon_ecc_get(gpu, sample.as_mut_ptr()) } {
+            unsafe { sample.assume_init_ref() }.rm_control(cmd, params)
+        } else {
+            nv_rs_core::rmapi::status::NOT_SUPPORTED
+        }
+    }
+    fn pg500_power_mw(&self, gpu: u32) -> u32 {
+        extern "C" {
+            fn nv_rs_hwmon_power_get(id: u32) -> u32;
+        }
+        if self.by_gpu(gpu).is_some() {
+            unsafe { nv_rs_hwmon_power_get(gpu) }
+        } else {
+            0
+        }
+    }
+
     fn present(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some()
     }

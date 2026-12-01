@@ -5439,10 +5439,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // None of these fallback controls has a hardware counter or page ledger.
             CMD_ECC_GET_AGGREGATE_ERROR_COUNTS
-            | CMD_ECC_GET_DETAILED_ERROR_COUNTS
             | CMD_GR_ECC_GET_ERRORS
-            | CMD_FB_ECC_GET_ERRORS
             | CMD_FB_GET_OFFLINED_PAGES => status::NOT_SUPPORTED,
+            CMD_ECC_GET_DETAILED_ERROR_COUNTS | CMD_FB_ECC_GET_ERRORS => {
+                self.engine.volatile_fb_ecc(entry.gpu_id, method.id, params)
+            }
             CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info(params),
             CMD_THERMAL_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::thermal_policy_control(params)
@@ -5487,7 +5488,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
                 if gpu.pci_device_id == 0x1db4_10de {
                     crate::rmapi::nvml_ctrl::pg500_power_monitor_status(
-                        gpu.live_power_mw,
+                        self.engine.pg500_power_mw(entry.gpu_id),
                         params,
                     )
                 } else {

@@ -85,6 +85,8 @@ extern "C" {
     fn nv_rs_v100_hbm_ndiv() -> u32;
     fn nv_rs_hbm_clock_failure(pci: *mut c_void, reason: *const core::ffi::c_char);
     fn nv_rs_hbm_clock_log(from_khz: u32, to_khz: u32, from_ndiv: u32, to_ndiv: u32, lock_us: u32);
+    fn nv_rs_pci_ecc_guard(pci: *mut c_void) -> u32;
+    fn nv_rs_pci_latch_ecc_guard(pci: *mut c_void, quarantine: bool);
     fn nv_rs_pci_is_pg500(pci: *mut c_void) -> bool;
     fn nv_rs_pg500_rom_unavailable(id: u32);
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
@@ -452,8 +454,9 @@ struct Persist {
     /// The budget of the starts while they run (`level_guard::Budget`):
     /// every wait started meanwhile ends no later. `None` in the teardown.
     budget: Option<level_guard::Budget>,
-    /// Heap-backed scratch buffers for `RM_PMU_UNIT_PMGR` (`0x294`) and `RM_PMU_UNIT_VOLT` (`0xd8`)
-    /// RPCs so kernel stack frames stay strictly <= 1,024 bytes.
+    // Persist is allocated zeroed. The collector starts with an empty, invalid snapshot.
+    ecc: nv_rs_core::gpu::gv100_ecc::Gv100FbpaEccCollector,
+    /// Heap-backed scratch buffers for PMGR and VOLT RPCs.
     pmgr_rpc_buf: [u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS],
     volt_rpc_buf: [u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE],
 }
@@ -2594,7 +2597,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 let mut hbm = HbmSession::default();
                                 let mut last_hbm_request = unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
                                 let mut live_mclk_khz = 0u32;
-                                let mut request_hbm = |regs: &mut LockedGpuRegisters, target: u8, mclk: &mut u32| {
+                                let request_hbm = |hbm: &mut HbmSession, regs: &mut LockedGpuRegisters, target: u8, mclk: &mut u32| {
                                     match hbm.request(regs, target, |us| unsafe { nv_rs_os_busy_us(us) }) {
                                         HbmUnlockStatus::Unlocked { from, to, lock_us } => {
                                             *mclk = to.khz();
@@ -2629,7 +2632,25 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         HbmUnlockStatus::Skipped => *mclk = 0,
                                     }
                                 };
-                                request_hbm(io.registers, last_hbm_request, &mut live_mclk_khz);
+                                let ecc = field!(io, ecc);
+                                let guard = unsafe { nv_rs_pci_ecc_guard(io.registers.pci_token()) };
+                                if guard & 1 != 0 {
+                                    hbm.inhibit();
+                                }
+                                ecc.sample.quarantined = guard & 2 != 0;
+                                runtime_ecc_sweep(io.registers, ecc, &mut hbm, &mut live_mclk_khz);
+                                if last_hbm_request == 0 || (ecc.sample.valid && !hbm.inhibited()) {
+                                    request_hbm(
+                                        &mut hbm,
+                                        io.registers,
+                                        last_hbm_request,
+                                        &mut live_mclk_khz,
+                                    );
+                                    if hbm.unknown() {
+                                        ecc.sample.quarantined = true;
+                                        publish_ecc(io.registers, &ecc.sample);
+                                    }
+                                }
                                 let init_power_mw = sample_power(io.registers);
                                 unsafe {
                                     crate::rmapi_node::update_live_telemetry(
@@ -2638,17 +2659,22 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         None,
                                         init_power_mw,
                                         Some(live_volt_uv),
-                                        board.as_ref().map(|b|b.limits_mw),
+                                        board.as_ref().map(|b| b.limits_mw),
                                     );
                                 }
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
+                                    runtime_ecc_sweep(regs, ecc, &mut hbm, &mut live_mclk_khz);
                                     // Live sysfs clock tuning: re-apply GPC/HBM NDIV without module reload.
                                     let new_req_gpc =
                                         unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16;
                                     let new_gpc = new_req_gpc.min(gpc_ceiling);
                                     if new_gpc == 0 && applied_gpc_ndiv != 0 {
                                         if let Some(saved) = p0_restore.take() {
-                                            nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(regs, saved, |us| unsafe { nv_rs_os_busy_us(us) });
+                                            nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
+                                                regs,
+                                                saved,
+                                                |us| unsafe { nv_rs_os_busy_us(us) },
+                                            );
                                         }
                                         applied_gpc_ndiv = 0;
                                     } else if new_gpc != applied_gpc_ndiv {
@@ -2683,7 +2709,18 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8;
                                     if new_hbm != last_hbm_request {
                                         last_hbm_request = new_hbm;
-                                        request_hbm(regs, new_hbm, &mut live_mclk_khz);
+                                        if new_hbm == 0 || (ecc.sample.valid && !hbm.inhibited()) {
+                                            request_hbm(
+                                                &mut hbm,
+                                                regs,
+                                                new_hbm,
+                                                &mut live_mclk_khz,
+                                            );
+                                            if hbm.unknown() {
+                                                ecc.sample.quarantined = true;
+                                                publish_ecc(regs, &ecc.sample);
+                                            }
+                                        }
                                     }
                                     if let Some(ref mut st) = p0_restore {
                                         let _ = nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
@@ -2701,7 +2738,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             hw_util,
                                             hw_power_mw,
                                             Some(live_volt_uv),
-                                        board.as_ref().map(|b|b.limits_mw),
+                                            board.as_ref().map(|b| b.limits_mw),
                                         );
                                     }
                                 };
@@ -2871,8 +2908,16 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         c6,
                                     );
                                 }
-                                if !hbm.restore(io.registers, |us| unsafe { nv_rs_os_busy_us(us) }) {
-                                    unsafe { nv_rs_hbm_clock_failure(io.registers.pci_token(), c"unknown, further HBM writes inhibited".as_ptr()) };
+                                if !hbm.restore(io.registers, |us| unsafe { nv_rs_os_busy_us(us) })
+                                {
+                                    ecc.sample.quarantined = true;
+                                    publish_ecc(io.registers, &ecc.sample);
+                                    unsafe {
+                                        nv_rs_hbm_clock_failure(
+                                            io.registers.pci_token(),
+                                            c"unknown, further HBM writes inhibited".as_ptr(),
+                                        )
+                                    };
                                 }
                                 if let Some(saved_p0) = p0_restore {
                                     nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
@@ -3287,14 +3332,95 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn publish_ecc(regs: &LockedGpuRegisters, sample: &nv_rs_core::gpu::gv100_ecc::Sample) {
+    extern "C" {
+        fn nv_rs_hwmon_ecc_update(id: u32, sample: *const nv_rs_core::gpu::gv100_ecc::Sample);
+    }
+    unsafe {
+        if sample.quarantined {
+            nv_rs_pci_latch_ecc_guard(regs.pci_token(), true);
+        }
+        nv_rs_hwmon_ecc_update(nv_rs_pci_gpu_id(regs.pci_token()), sample);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_ecc_sweep(
+    regs: &mut LockedGpuRegisters,
+    ecc: &mut nv_rs_core::gpu::gv100_ecc::Gv100FbpaEccCollector,
+    hbm: &mut nv_rs_core::gpu::hbm_clock::HbmSession,
+    mclk: &mut u32,
+) {
+    extern "C" {
+        fn nv_rs_ecc_fault(
+            id: u32,
+            fault: *const nv_rs_core::gpu::gv100_ecc::Fault,
+            sec: u64,
+            ded: u64,
+            mclk: u32,
+            temp: i32,
+        );
+    }
+    let pci = regs.pci_token();
+    let id = unsafe { nv_rs_pci_gpu_id(pci) };
+    let raised = hbm.raised();
+    let was_unknown = hbm.unknown();
+    let observed = nv_rs_core::gpu::hbm_clock::survey_gv100_hbm(regs).map_or(0, |c| c.khz());
+    let temp = regs
+        .read32(0x20400)
+        .ok()
+        .filter(|v| *v != u32::MAX && *v >> 20 != 0xbad)
+        .map_or(-1, |v| (v & 511) as i32);
+    ecc.sweep(
+        regs,
+        hbm,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+        |f, s, d| unsafe {
+            nv_rs_pci_latch_ecc_guard(pci, f.requires_quarantine());
+            nv_rs_ecc_fault(id, &f, s, d, observed, temp)
+        },
+    );
+    if hbm.unknown() {
+        ecc.sample.quarantined = true;
+        if !was_unknown {
+            unsafe {
+                nv_rs_hbm_clock_failure(
+                    regs.pci_token(),
+                    c"ECC containment restore failed, clock unknown".as_ptr(),
+                )
+            };
+        }
+        *mclk = 0;
+    } else if raised && !hbm.raised() {
+        if !ecc.sample.valid {
+            unsafe {
+                nv_rs_hbm_clock_failure(
+                    regs.pci_token(),
+                    c"ECC sample invalid, restored baseline and inhibited raises".as_ptr(),
+                )
+            };
+        }
+        *mclk = nv_rs_core::gpu::hbm_clock::survey_gv100_hbm(regs).map_or(0, |c| c.khz());
+    } else {
+        *mclk = observed;
+    }
+    if hbm.inhibited() {
+        unsafe { nv_rs_pci_latch_ecc_guard(pci, ecc.sample.quarantined) };
+    }
+    publish_ecc(regs, &ecc.sample);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pg500_board(regs: &mut LockedGpuRegisters) -> Option<nv_rs_core::gpu::pg500_rom::Board> {
     let size = nv_rs_core::gpu::pg500_rom::physical_length(|byte| {
-        let word=regs.read32(0x300000+(byte as u32 & !3)).ok()?;
-        Some((word >> (8*(byte%4))) as u8)
+        let word = regs.read32(0x300000 + (byte as u32 & !3)).ok()?;
+        Some((word >> (8 * (byte % 4))) as u8)
     })?;
-    let storage=Storage::zeroed(size)?;
-    let data=unsafe { core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(),size) };
+    let storage = Storage::zeroed(size)?;
+    let data =
+        unsafe { core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(), size) };
     for (i, chunk) in data.chunks_exact_mut(4).enumerate() {
         let raw = regs.read32(0x300000 + i as u32 * 4).ok()?;
         chunk.copy_from_slice(&raw.to_le_bytes());

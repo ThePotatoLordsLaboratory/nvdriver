@@ -13,6 +13,9 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
+/* Bit 0 inhibits HBM raises. Bit 1 prevents new channel instances. */
+unsigned int nv_rs_pci_ecc_guard(struct nv_rs_pci *pci);
+void nv_rs_pci_latch_ecc_guard(struct nv_rs_pci *pci, bool quarantine);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
  * mapped is this driver's kernel mapping, never a userspace-visible address. */

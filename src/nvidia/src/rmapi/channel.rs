@@ -205,6 +205,13 @@ pub struct ContextBuffer {
 ///
 /// Unless a method says otherwise a failure status is returned to the client as it is.
 pub trait Engine {
+    fn volatile_fb_ecc(&self, _gpu: u32, _cmd: u32, _params: &mut [u8]) -> NvStatus {
+        crate::rmapi::status::NOT_SUPPORTED
+    }
+    fn pg500_power_mw(&self, _gpu: u32) -> u32 {
+        0
+    }
+
     /// Whether the FIFO side of `gpu` exists at all. `false` makes every channel-class
     /// constructor answer NOT_SUPPORTED after its parameter checks, before any state is
     /// made. Precondition for `true`: level 6 (KernelFifo and OBJFIFO loaded: CHID

@@ -4,7 +4,7 @@
  *
  * Exposes standard lm-sensors / btop / nvtop / Prometheus node_exporter channels:
  *   - temp1_input (millidegrees C), temp1_max (83000), temp1_crit (90000)
- *   - power1_average (microwatts), power1_cap (300000000)
+ *   - power1_average (microwatts), power1_cap (board policy, microwatts)
  *   - in0_input (millivolts)
  * plus live GPU clock & utilization sysfs attributes:
  *   - gpc_clock_mhz, mem_clock_mhz, gpu_util_pct, mem_util_pct
@@ -20,13 +20,19 @@
 
 #define NV_RS_HWMON_MAX_GPUS 32
 
+static_assert(sizeof(struct nv_rs_ecc_sample) == 296);
+static_assert(offsetof(struct nv_rs_ecc_sample, valid) == 292);
+
 struct nv_rs_hwmon_slot {
     bool in_use;
     u32 gpu_id;
     struct pci_dev *pdev;
     struct device *hwmon_dev;
+    bool pg500;
+    struct nv_rs_ecc_sample ecc;
+    unsigned long ecc_stamp;
     atomic_t temp_mc;
-    atomic_t power_uw;
+    atomic_t power_mw;
     atomic_t cap_mw;
     unsigned long power_stamp;
     atomic_t volt_mv;
@@ -51,7 +57,10 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
                                       u32 attr,
                                       int channel)
 {
-    (void)drvdata;
+    const struct nv_rs_hwmon_slot *slot = drvdata;
+    if (channel == 1 && slot->pg500 && type == hwmon_temp &&
+        (attr == hwmon_temp_input || attr == hwmon_temp_label))
+        return 0444;
     if (channel != 0)
         return 0;
     switch (type) {
@@ -79,6 +88,8 @@ static int nv_rs_hwmon_read(struct device *dev,
                             long *val)
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    if (slot && slot->pg500 && type == hwmon_temp && channel == 1 && attr == hwmon_temp_input)
+        return -ENODATA;
     if (!slot || channel != 0)
         return -EINVAL;
     switch (type) {
@@ -98,9 +109,9 @@ static int nv_rs_hwmon_read(struct device *dev,
         return -EOPNOTSUPP;
     case hwmon_power:
         if (attr == hwmon_power_average) {
-            if (time_after(jiffies, READ_ONCE(slot->power_stamp) + 3 * HZ))
+            if (slot->pg500 && time_after(jiffies, READ_ONCE(slot->power_stamp) + 3 * HZ))
                 return -ENODATA;
-            *val = (long)atomic_read(&slot->power_uw);
+            *val = (long)atomic_read(&slot->power_mw) * 1000;
             return *val ? 0 : -ENODATA;
         }
         if (attr == hwmon_power_cap) {
@@ -119,8 +130,17 @@ static int nv_rs_hwmon_read(struct device *dev,
     }
 }
 
+static int nv_rs_hwmon_string(struct device *dev, enum hwmon_sensor_types type,
+                              u32 attr, int channel, const char **str)
+{
+    if (type != hwmon_temp || channel != 1 || attr != hwmon_temp_label)
+        return -EOPNOTSUPP;
+    *str = "hbm";
+    return 0;
+}
+
 static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
-    HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT),
+    HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT, HWMON_T_INPUT | HWMON_T_LABEL),
     HWMON_CHANNEL_INFO(power, HWMON_P_AVERAGE | HWMON_P_CAP),
     HWMON_CHANNEL_INFO(in, HWMON_I_INPUT),
     NULL,
@@ -129,6 +149,7 @@ static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
 static const struct hwmon_ops nv_rs_hwmon_ops = {
     .is_visible = nv_rs_hwmon_is_visible,
     .read = nv_rs_hwmon_read,
+    .read_string = nv_rs_hwmon_string,
 };
 
 static const struct hwmon_chip_info nv_rs_hwmon_chip_info = {
@@ -177,6 +198,36 @@ static ssize_t mem_util_pct_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(mem_util_pct);
 
+static bool ecc_current(const struct nv_rs_hwmon_slot *slot)
+{
+    return slot->ecc.valid && time_before_eq(jiffies, slot->ecc_stamp + 3 * HZ);
+}
+
+static ssize_t ecc_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    u64 field[5];
+    int index = to_sensor_dev_attr(attr)->index;
+    ssize_t n = -ENODATA;
+
+    mutex_lock(&nv_rs_hwmon_lock);
+    if (slot->in_use && ecc_current(slot) &&
+        nv_rs_ecc_sysfs_fields(&slot->ecc, index, field)) {
+        if (index == 4)
+            n = sysfs_emit(buf, "%llu %llu %#llx %llu %llu\n",
+                           field[0], field[1], field[2], field[3], field[4]);
+        else
+            n = sysfs_emit(buf, "%llu\n", field[0]);
+    }
+    mutex_unlock(&nv_rs_hwmon_lock);
+    return n;
+}
+static SENSOR_DEVICE_ATTR_RO(ecc_dram_corrected, ecc, 0);
+static SENSOR_DEVICE_ATTR_RO(ecc_dram_uncorrected, ecc, 1);
+static SENSOR_DEVICE_ATTR_RO(ecc_fault_latched, ecc, 2);
+static SENSOR_DEVICE_ATTR_RO(ecc_quarantined, ecc, 3);
+static SENSOR_DEVICE_ATTR_RO(ecc_last_fault, ecc, 4);
+
 static struct attribute *nv_rs_hwmon_extra_attrs[] = {
     &dev_attr_gpc_clock_mhz.attr,
     &dev_attr_mem_clock_mhz.attr,
@@ -184,7 +235,20 @@ static struct attribute *nv_rs_hwmon_extra_attrs[] = {
     &dev_attr_mem_util_pct.attr,
     NULL,
 };
-ATTRIBUTE_GROUPS(nv_rs_hwmon_extra);
+
+static struct attribute *nv_rs_ecc_attrs[] = {
+    &sensor_dev_attr_ecc_dram_corrected.dev_attr.attr,
+    &sensor_dev_attr_ecc_dram_uncorrected.dev_attr.attr,
+    &sensor_dev_attr_ecc_fault_latched.dev_attr.attr,
+    &sensor_dev_attr_ecc_quarantined.dev_attr.attr,
+    &sensor_dev_attr_ecc_last_fault.dev_attr.attr,
+
+    NULL,
+};
+static const struct attribute_group nv_rs_clock_group = { .attrs = nv_rs_hwmon_extra_attrs };
+static const struct attribute_group nv_rs_ecc_group = { .attrs = nv_rs_ecc_attrs };
+static const struct attribute_group *nv_rs_gv100_groups[] = { &nv_rs_clock_group, &nv_rs_ecc_group, NULL };
+static const struct attribute_group *nv_rs_hwmon_extra_groups[] = { &nv_rs_clock_group, NULL };
 
 int nv_rs_hwmon_register(struct pci_dev *pdev)
 {
@@ -211,8 +275,10 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
 
     slot->gpu_id = gpu_id;
     slot->pdev = pdev;
+    slot->pg500 = pdev->device == 0x1db4;
+    slot->ecc.valid = false;
     atomic_set(&slot->temp_mc, 35000);
-    atomic_set(&slot->power_uw, 0);
+    atomic_set(&slot->power_mw, 0);
     atomic_set(&slot->cap_mw, pdev->device == 0x1db4 ? 250000 : 300000);
     atomic_set(&slot->volt_mv, 800);
     atomic_set(&slot->gpc_mhz, 555);
@@ -222,7 +288,8 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
 
     hwmon = hwmon_device_register_with_info(&pdev->dev, "nvdriver", slot,
                                             &nv_rs_hwmon_chip_info,
-                                            nv_rs_hwmon_extra_groups);
+                                            (pdev->device & 0xff80) == 0x1d80 ?
+                                                nv_rs_gv100_groups : nv_rs_hwmon_extra_groups);
     if (IS_ERR(hwmon)) {
         int err = PTR_ERR(hwmon);
         slot->pdev = NULL;
@@ -247,13 +314,17 @@ void nv_rs_hwmon_unregister(struct pci_dev *pdev)
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         if (nv_rs_hwmon_slots[i].in_use && nv_rs_hwmon_slots[i].pdev == pdev) {
             struct device *hwmon = nv_rs_hwmon_slots[i].hwmon_dev;
-            nv_rs_hwmon_slots[i].in_use = false;
+            nv_rs_hwmon_slots[i].ecc.valid = false;
             nv_rs_hwmon_slots[i].hwmon_dev = NULL;
-            nv_rs_hwmon_slots[i].pdev = NULL;
+
             nv_rs_hwmon_slots[i].gpu_id = 0;
             mutex_unlock(&nv_rs_hwmon_lock);
             if (hwmon)
                 hwmon_device_unregister(hwmon);
+            mutex_lock(&nv_rs_hwmon_lock);
+            nv_rs_hwmon_slots[i].pdev = NULL;
+            nv_rs_hwmon_slots[i].in_use = false;
+            mutex_unlock(&nv_rs_hwmon_lock);
             return;
         }
     }
@@ -262,8 +333,6 @@ void nv_rs_hwmon_unregister(struct pci_dev *pdev)
 
 void nv_rs_hwmon_update(u32 gpu_id,
                         u32 temp_c,
-                        u32 power_mw,
-                        u32 cap_mw,
                         u32 volt_uv,
                         u32 gpc_mhz,
                         u32 mem_mhz,
@@ -271,19 +340,87 @@ void nv_rs_hwmon_update(u32 gpu_id,
                         u32 mem_util_pct)
 {
     int i;
+    mutex_lock(&nv_rs_hwmon_lock);
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
-        if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
+        if (slot->in_use && slot->hwmon_dev && slot->gpu_id == gpu_id) {
             atomic_set(&slot->temp_mc, (int)(temp_c * 1000u));
-            WRITE_ONCE(slot->power_stamp, jiffies);
-            atomic_set(&slot->cap_mw, cap_mw);
-            atomic_set(&slot->power_uw, (int)(power_mw * 1000u));
             atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
             atomic_set(&slot->gpc_mhz, (int)gpc_mhz);
             atomic_set(&slot->mem_mhz, (int)mem_mhz);
             atomic_set(&slot->gpu_util_pct, (int)gpu_util_pct);
             atomic_set(&slot->mem_util_pct, (int)mem_util_pct);
-            return;
+            break;
         }
     }
+    mutex_unlock(&nv_rs_hwmon_lock);
+}
+
+static struct nv_rs_hwmon_slot *find_slot_locked(u32 id)
+{
+    int i;
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *s = &nv_rs_hwmon_slots[i];
+        if (s->in_use && s->hwmon_dev && s->gpu_id == id)
+            return s;
+    }
+    return NULL;
+}
+
+void nv_rs_hwmon_power_update(u32 id, u32 power_mw, u32 cap_mw)
+{
+    struct nv_rs_hwmon_slot *slot;
+    mutex_lock(&nv_rs_hwmon_lock);
+    slot = find_slot_locked(id);
+    if (slot) {
+        atomic_set(&slot->power_mw, power_mw <= INT_MAX ? power_mw : 0);
+        if (cap_mw)
+            atomic_set(&slot->cap_mw, cap_mw);
+        WRITE_ONCE(slot->power_stamp, jiffies);
+    }
+    mutex_unlock(&nv_rs_hwmon_lock);
+}
+
+void nv_rs_hwmon_ecc_update(u32 id, const struct nv_rs_ecc_sample *sample)
+{
+    struct nv_rs_hwmon_slot *s;
+    mutex_lock(&nv_rs_hwmon_lock);
+    s = find_slot_locked(id);
+    if (s) {
+        s->ecc = *sample;
+        s->ecc_stamp = jiffies;
+    }
+    mutex_unlock(&nv_rs_hwmon_lock);
+}
+
+bool nv_rs_hwmon_ecc_get(u32 id, struct nv_rs_ecc_sample *out)
+{
+    struct nv_rs_hwmon_slot *s;
+    bool valid;
+    mutex_lock(&nv_rs_hwmon_lock);
+    s = find_slot_locked(id);
+    valid = s && ecc_current(s);
+    if (valid)
+        *out = s->ecc;
+    mutex_unlock(&nv_rs_hwmon_lock);
+    return valid;
+}
+
+u32 nv_rs_hwmon_power_get(u32 id)
+{
+    struct nv_rs_hwmon_slot *s;
+    u32 mw = 0;
+    mutex_lock(&nv_rs_hwmon_lock);
+    s = find_slot_locked(id);
+    if (s && time_before_eq(jiffies, s->power_stamp + 3 * HZ))
+        mw = atomic_read(&s->power_mw);
+    mutex_unlock(&nv_rs_hwmon_lock);
+    return mw;
+}
+
+void nv_rs_ecc_fault(u32 id, const struct nv_rs_ecc_fault *f, u64 sec, u64 ded,
+                     u32 mclk_khz, s32 temp_c)
+{
+    pr_err("nvidia_rs: GPU %08x FBPA=%u sub=%u status=%#x SEC=%llu DED=%llu mclk_khz=%u temp_c=%d\n",
+           id, f->fbpa, f->sub, f->status, sec, ded, mclk_khz, temp_c);
 }
