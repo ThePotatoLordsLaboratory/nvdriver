@@ -17,6 +17,7 @@ struct Model {
     checks: Vec<u32>,
     replies: Vec<Reply>,
     passes: u32,
+    ina_reply: Option<[u8; 2]>,
 }
 
 impl Model {
@@ -28,6 +29,7 @@ impl Model {
             checks: Vec::new(),
             replies: Vec::new(),
             passes: 0,
+            ina_reply: None,
         }
     }
 
@@ -149,6 +151,11 @@ impl Io for Model {
         let sequence = self.surface[start + 0xb];
         self.surface[start + 0x18] = 0;
         self.surface[start + 0x19] = reply.4;
+        if let Some(word) = self.ina_reply.take() {
+            let at = crate::gpu::pmgr_i2c::PMU_I2C_READ_SURFACE as usize;
+            assert_eq!(self.surface[at..at + 4], [0xff; 4]);
+            self.surface[at..at + 2].copy_from_slice(&word);
+        }
         self.surface[start + 0x24] = 0x77;
         let message = (MSGQ_OFFSET + reply.1 * MESSAGE_ELEMENT) as usize;
         self.surface[message..message + MESSAGE_ELEMENT as usize]
@@ -660,4 +667,30 @@ fn a_failed_wait_leaves_no_pending_request() {
         Err(NvStatus(0x999))
     );
     assert_eq!(transport.pending, None);
+}
+
+#[test]
+fn pg500_synchronous_read_requires_firmware_success_and_new_surface_bytes() {
+    use crate::gpu::pmgr_i2c::{read_pg500_pmu, PMU_I2C_READ_SURFACE};
+    for (out, flcn, expected_stage) in [
+        (Some([0x54, 0x49]), 0, 0),
+        (None, 0, 4),
+        (Some([0x54, 0x49]), 2, 3),
+    ] {
+        let (mut model, mut transport) = ready();
+        let at = PMU_I2C_READ_SURFACE as usize;
+        model.surface.resize(at + 4, 0);
+        model.surface[at..at + 2].copy_from_slice(&[0x54, 0x49]); // stale previous identity
+        model.ina_reply = out;
+        model.replies = vec![(1, 1, 1, 0, flcn, 0, 4)];
+        let result = read_pg500_pmu(&mut transport, &mut model, 0x40, 0xfe);
+        if expected_stage == 0 {
+            assert_eq!(result, Ok(0x5449));
+        } else {
+            let (stage, _, raw_status) = result.unwrap_err();
+            assert_eq!((stage, raw_status), (expected_stage, u32::from(flcn)));
+        }
+        assert!(transport.pending.is_none());
+        assert_eq!(model.registers[&LPQ_HEAD], 1); // one completed I2C request, no task load
+    }
 }

@@ -3039,3 +3039,27 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     assert_eq!(ctrl_ext9::dispatch(0xDEAD_BEEF, &mut []), None);
     assert_eq!(ctrl_ext10::dispatch(0xDEAD_BEEF, &mut []), None);
 }
+
+#[test]
+fn pg500_nvml_consumes_only_requested_fresh_governor_reasons() {
+    use crate::rmapi::nvml_ctrl;
+    let mut params = [0u8; 1872];
+    params[12] = 3;
+    assert_eq!(nvml_ctrl::pg500_throttle_status(&mut params, 1), status::OK);
+    assert_eq!(params[0x4c], 1);
+    params[12] = 1;
+    assert_eq!(nvml_ctrl::pg500_throttle_status(&mut params, 2), status::OK);
+    assert_eq!(params[0x4c], 0);
+    assert_eq!(nvml_ctrl::pg500_throttle_status(&mut params, 4), status::NOT_SUPPORTED);
+}
+
+#[test]
+fn thermal_system_does_not_return_core_temperature_for_memory() {
+    let mut params = [0u8; 1432];
+    for (offset, value) in [(0, 1u32), (8, 0x2c), (20, 1), (32, 0x301), (36, 2)] {
+        params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(crate::rmapi::nvml_ctrl::thermal_system_execute_v2(30, &mut params), status::OK);
+    assert_eq!(params[28..32], [0; 4]); // command not executed
+    assert_eq!(params[40..44], [0; 4]);
+}

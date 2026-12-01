@@ -4641,6 +4641,15 @@ impl Engine for LiveEnginePool {
             nv_rs_core::rmapi::status::NOT_SUPPORTED
         }
     }
+    fn pg500_policy(&self, gpu: u32) -> Option<(u32, u32)> {
+        extern "C" {
+            fn nv_rs_hwmon_policy_get(id: u32, cap: *mut u32, reason: *mut u32) -> bool;
+        }
+        let (mut cap, mut reason) = (0, 0);
+        (self.by_gpu(gpu).is_some() && unsafe { nv_rs_hwmon_policy_get(gpu, &mut cap, &mut reason) })
+            .then_some((cap, reason))
+    }
+
     fn pg500_power_mw(&self, gpu: u32) -> u32 {
         extern "C" {
             fn nv_rs_hwmon_power_get(id: u32) -> u32;

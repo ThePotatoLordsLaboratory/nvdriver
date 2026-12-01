@@ -13,6 +13,7 @@ pub struct Monitor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Board {
     pub port: u8,
+    pub pmu_sensor_bus: bool,
     pub monitors: [Monitor; 2],
     /// (device, provider) in logical TGP relation order.
     pub inputs: [(u8, u8); 3],
@@ -330,6 +331,9 @@ pub fn parse(rom: &[u8]) -> Option<Board> {
         return None;
     }
     Some(Board {
+        pmu_sensor_bus: bus == [0xe2, 0x03, 0x00, 0x30]
+            && monitors[0].addr == 0x40
+            && monitors[1].addr == 0x41,
         port,
         monitors,
         inputs,
@@ -369,6 +373,7 @@ mod tests {
             (board.port, board.monitors[0].addr, board.monitors[1].addr),
             (2, 0x40, 0x41)
         );
+        assert!(board.pmu_sensor_bus);
         assert_eq!(board.monitors[0].shunt_q8, [0x500; 3]);
         assert_eq!(board.monitors[1].shunt_q8, [0x500, 0xff00, 0xff00]);
         assert_eq!(board.inputs, [(0, 0), (0, 1), (0, 2)]);
@@ -416,10 +421,27 @@ mod tests {
             other => panic!("unexpected TGP provider {other:?}"),
         };
         assert_eq!(pg500_power(&board, read), Ok(36_000));
+        // Independent lane magnitudes ensure repeating a single provider
+        // cannot pass the TGP test. The second monitor supplies identity only.
+        let mut lane_reads = [0; 3];
+        let total = pg500_power(&board, |addr, reg| {
+            if addr == 0x40 && matches!(reg, 1 | 3 | 5) {
+                let lane = usize::from(reg / 2);
+                lane_reads[lane] += 1;
+                Ok([125, 250, 500][lane] << 3)
+            } else {
+                read(addr, reg)
+            }
+        });
+        assert_eq!(lane_reads, [1, 1, 1]);
+        assert_eq!(total, Ok(84_000));
+
         for (bad_addr, bad_reg, value, error) in [
             (0x40, 0x0f, 0, I2cError::StaleConversion),
             (0x40, 0, 0x4127, I2cError::StaleConversion),
             (0x41, 0xff, 0, I2cError::IdentityMismatch),
+            (0x40, 4, 0, I2cError::InvalidSample),
+            (0x40, 5, 1, I2cError::InvalidSample),
         ] {
             assert_eq!(
                 pg500_power(&board, |addr, reg| if (addr, reg) == (bad_addr, bad_reg) {

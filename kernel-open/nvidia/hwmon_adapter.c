@@ -17,6 +17,7 @@
 #include <linux/pci.h>
 #include <linux/sysfs.h>
 #include "hwmon_adapter.h"
+#include "clock_adapter.h"
 
 #define NV_RS_HWMON_MAX_GPUS 32
 
@@ -34,7 +35,8 @@ struct nv_rs_hwmon_slot {
     atomic_t temp_mc;
     atomic_t power_mw;
     atomic_t cap_mw;
-    unsigned long power_stamp;
+    atomic_t min_mw, max_mw, throttle_reason;
+    u64 power_stamp;
     atomic_t volt_mv;
     atomic_t gpc_mhz;
     atomic_t mem_mhz;
@@ -69,6 +71,8 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
             return 0444;
         return 0;
     case hwmon_power:
+        if (slot->pg500 && (attr == hwmon_power_cap_min || attr == hwmon_power_cap_max))
+            return 0444;
         if (attr == hwmon_power_average || attr == hwmon_power_cap)
             return 0444;
         return 0;
@@ -79,6 +83,35 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
     default:
         return 0;
     }
+}
+
+static bool power_current(const struct nv_rs_hwmon_slot *s)
+{
+    return s->power_stamp && nv_rs_clock_monotonic_ns() - s->power_stamp <= 3000000000ULL;
+}
+
+static int read_power(struct nv_rs_hwmon_slot *slot, u32 attr, long *val)
+{
+    int rc = 0;
+    mutex_lock(&nv_rs_hwmon_lock);
+    if (slot->pg500 && !power_current(slot)) {
+        rc = -ENODATA;
+    } else {
+        switch (attr) {
+        case hwmon_power_average: *val = atomic_read(&slot->power_mw); break;
+        case hwmon_power_cap: *val = atomic_read(&slot->cap_mw); break;
+        case hwmon_power_cap_min: *val = atomic_read(&slot->min_mw); break;
+        case hwmon_power_cap_max: *val = atomic_read(&slot->max_mw); break;
+        default: rc = -EOPNOTSUPP; break;
+        }
+        if (!rc) {
+            *val *= 1000;
+            if (!*val)
+                rc = -ENODATA;
+        }
+    }
+    mutex_unlock(&nv_rs_hwmon_lock);
+    return rc;
 }
 
 static int nv_rs_hwmon_read(struct device *dev,
@@ -108,17 +141,7 @@ static int nv_rs_hwmon_read(struct device *dev,
         }
         return -EOPNOTSUPP;
     case hwmon_power:
-        if (attr == hwmon_power_average) {
-            if (slot->pg500 && time_after(jiffies, READ_ONCE(slot->power_stamp) + 3 * HZ))
-                return -ENODATA;
-            *val = (long)atomic_read(&slot->power_mw) * 1000;
-            return *val ? 0 : -ENODATA;
-        }
-        if (attr == hwmon_power_cap) {
-            *val = (long)atomic_read(&slot->cap_mw) * 1000;
-            return 0;
-        }
-        return -EOPNOTSUPP;
+        return read_power(slot, attr, val);
     case hwmon_in:
         if (attr == hwmon_in_input) {
             *val = atomic_read(&slot->volt_mv);
@@ -141,7 +164,7 @@ static int nv_rs_hwmon_string(struct device *dev, enum hwmon_sensor_types type,
 
 static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
     HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT, HWMON_T_INPUT | HWMON_T_LABEL),
-    HWMON_CHANNEL_INFO(power, HWMON_P_AVERAGE | HWMON_P_CAP),
+    HWMON_CHANNEL_INFO(power, HWMON_P_AVERAGE | HWMON_P_CAP | HWMON_P_CAP_MIN | HWMON_P_CAP_MAX),
     HWMON_CHANNEL_INFO(in, HWMON_I_INPUT),
     NULL,
 };
@@ -166,6 +189,17 @@ static ssize_t gpc_clock_mhz_show(struct device *dev,
     return sysfs_emit(buf, "%d\n", atomic_read(&slot->gpc_mhz));
 }
 static DEVICE_ATTR_RO(gpc_clock_mhz);
+
+static ssize_t power_throttle_reason_show(struct device *dev, struct device_attribute *attr,
+                                          char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    u32 cap, reason;
+    if (!nv_rs_hwmon_policy_get(slot->gpu_id, &cap, &reason))
+        return -ENODATA;
+    return sysfs_emit(buf, "%u\n", reason);
+}
+static DEVICE_ATTR_RO(power_throttle_reason);
 
 static ssize_t mem_clock_mhz_show(struct device *dev,
                                   struct device_attribute *attr,
@@ -245,8 +279,13 @@ static struct attribute *nv_rs_ecc_attrs[] = {
 
     NULL,
 };
+static struct attribute *pg500_attrs[] = { &dev_attr_power_throttle_reason.attr, NULL };
+static const struct attribute_group pg500_group = { .attrs = pg500_attrs };
 static const struct attribute_group nv_rs_clock_group = { .attrs = nv_rs_hwmon_extra_attrs };
 static const struct attribute_group nv_rs_ecc_group = { .attrs = nv_rs_ecc_attrs };
+static const struct attribute_group *pg500_groups[] = {
+    &nv_rs_clock_group, &nv_rs_ecc_group, &pg500_group, NULL
+};
 static const struct attribute_group *nv_rs_gv100_groups[] = { &nv_rs_clock_group, &nv_rs_ecc_group, NULL };
 static const struct attribute_group *nv_rs_hwmon_extra_groups[] = { &nv_rs_clock_group, NULL };
 
@@ -277,9 +316,13 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     slot->pdev = pdev;
     slot->pg500 = pdev->device == 0x1db4;
     slot->ecc.valid = false;
+    slot->power_stamp = 0;
     atomic_set(&slot->temp_mc, 35000);
     atomic_set(&slot->power_mw, 0);
-    atomic_set(&slot->cap_mw, pdev->device == 0x1db4 ? 250000 : 300000);
+    atomic_set(&slot->cap_mw, pdev->device == 0x1db4 ? 0 : 300000);
+    atomic_set(&slot->min_mw, 0);
+    atomic_set(&slot->max_mw, 0);
+    atomic_set(&slot->throttle_reason, 0);
     atomic_set(&slot->volt_mv, 800);
     atomic_set(&slot->gpc_mhz, 555);
     atomic_set(&slot->mem_mhz, 0);
@@ -289,7 +332,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     hwmon = hwmon_device_register_with_info(&pdev->dev, "nvdriver", slot,
                                             &nv_rs_hwmon_chip_info,
                                             (pdev->device & 0xff80) == 0x1d80 ?
-                                                nv_rs_gv100_groups : nv_rs_hwmon_extra_groups);
+                                                (slot->pg500 ? pg500_groups : nv_rs_gv100_groups) : nv_rs_hwmon_extra_groups);
     if (IS_ERR(hwmon)) {
         int err = PTR_ERR(hwmon);
         slot->pdev = NULL;
@@ -315,6 +358,7 @@ void nv_rs_hwmon_unregister(struct pci_dev *pdev)
         if (nv_rs_hwmon_slots[i].in_use && nv_rs_hwmon_slots[i].pdev == pdev) {
             struct device *hwmon = nv_rs_hwmon_slots[i].hwmon_dev;
             nv_rs_hwmon_slots[i].ecc.valid = false;
+            nv_rs_hwmon_slots[i].power_stamp = 0;
             nv_rs_hwmon_slots[i].hwmon_dev = NULL;
 
             nv_rs_hwmon_slots[i].gpu_id = 0;
@@ -367,18 +411,38 @@ static struct nv_rs_hwmon_slot *find_slot_locked(u32 id)
     return NULL;
 }
 
-void nv_rs_hwmon_power_update(u32 id, u32 power_mw, u32 cap_mw)
+void nv_rs_hwmon_power_update(u32 id, u32 power_mw, u32 cap_mw, u32 min_mw, u32 max_mw, u32 reason, u64 stamp)
 {
     struct nv_rs_hwmon_slot *slot;
     mutex_lock(&nv_rs_hwmon_lock);
     slot = find_slot_locked(id);
     if (slot) {
         atomic_set(&slot->power_mw, power_mw <= INT_MAX ? power_mw : 0);
-        if (cap_mw)
+        if (slot->pg500) {
             atomic_set(&slot->cap_mw, cap_mw);
-        WRITE_ONCE(slot->power_stamp, jiffies);
+            atomic_set(&slot->min_mw, min_mw);
+            atomic_set(&slot->max_mw, max_mw);
+            atomic_set(&slot->throttle_reason, reason);
+        }
+        slot->power_stamp = stamp;
     }
     mutex_unlock(&nv_rs_hwmon_lock);
+}
+
+bool nv_rs_hwmon_policy_get(u32 id, u32 *cap, u32 *reason)
+{
+    struct nv_rs_hwmon_slot *s;
+    bool valid;
+    mutex_lock(&nv_rs_hwmon_lock);
+    s = find_slot_locked(id);
+    valid = s && s->pg500 && atomic_read(&s->cap_mw) &&
+            power_current(s);
+    if (valid) {
+        *cap = atomic_read(&s->cap_mw);
+        *reason = atomic_read(&s->throttle_reason);
+    }
+    mutex_unlock(&nv_rs_hwmon_lock);
+    return valid;
 }
 
 void nv_rs_hwmon_ecc_update(u32 id, const struct nv_rs_ecc_sample *sample)
@@ -412,7 +476,7 @@ u32 nv_rs_hwmon_power_get(u32 id)
     u32 mw = 0;
     mutex_lock(&nv_rs_hwmon_lock);
     s = find_slot_locked(id);
-    if (s && time_before_eq(jiffies, s->power_stamp + 3 * HZ))
+    if (s && power_current(s))
         mw = atomic_read(&s->power_mw);
     mutex_unlock(&nv_rs_hwmon_lock);
     return mw;

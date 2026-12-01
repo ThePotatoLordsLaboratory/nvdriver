@@ -293,6 +293,17 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     Some((temp_c, ndiv_to_khz(next_ndiv)))
 }
 
+/// Confirm that every owned divider and clock request returned to its saved
+/// value before releasing ownership or reducing an explicitly raised rail.
+pub fn restored_gv100_p0(regs: &mut impl RegisterIo, saved: &SavedP0State) -> bool {
+    NAFLLS
+        .iter()
+        .zip(saved.orig_req)
+        .all(|(base, req)| regs.read32(base + NAFLL_OFF_SW_FREQ_REQ) == Ok(req))
+        && regs.read32(LDIV_0) == Ok(saved.ldiv0)
+        && regs.read32(LDIV_1) == Ok(saved.ldiv1)
+}
+
 /// Restores GV100 NAFLL clocks and derived LDIVs.
 #[inline(never)]
 pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
@@ -364,6 +375,19 @@ mod tests {
             self.regs.insert(offset, value);
             Ok(())
         }
+    }
+
+    #[test]
+    fn rail_restore_requires_all_original_clock_requests_and_dividers() {
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        let P0BoostStatus::Boosted { saved, .. } = boost_gv100_p0(&mut gpu, 172, |_| {}) else {
+            panic!("expected a saved clock state");
+        };
+        assert!(!restored_gv100_p0(&mut gpu, &saved));
+        restore_gv100_p0(&mut gpu, saved, |_| {});
+        assert!(restored_gv100_p0(&mut gpu, &saved));
+        gpu.regs.insert(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, u32::MAX);
+        assert!(!restored_gv100_p0(&mut gpu, &saved));
     }
 
     #[test]

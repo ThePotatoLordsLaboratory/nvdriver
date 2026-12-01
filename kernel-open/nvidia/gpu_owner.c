@@ -97,6 +97,20 @@ void nv_rs_ina_failure(u32 id, u32 port, u32 addr, u32 reg, u32 stage, u32 error
     pr_warn_ratelimited("nvidia_rs: GPU %08x INA port=%u addr=0x%02x register=0x%02x stage=%s error=%u control=%08x override=%08x\n",
                         id, port, addr, reg, stage < ARRAY_SIZE(stages) ? stages[stage] : "unknown", error, ctrl, ovr);
 }
+void nv_rs_pg500_rpc_failure(u32 id, u32 addr, u32 reg, u32 stage,
+                             u32 status, u32 flcn, u32 sensor_error, u32 raw, bool initial)
+{
+    static const char *const stages[] = { "route", "prepare", "transport", "completion",
+                                          "readback", "sample", "deadline" };
+    pr_warn_ratelimited("nvidia_rs: GPU %08x PG500 INA %s addr=%#x reg=%#x stage=%s unit=0x01 func=0x01 status=%#x flcn_status=%#x sensor_error=%u last_word=%#x\n",
+                        id, initial ? "init" : "poll", addr, reg, stage < ARRAY_SIZE(stages) ? stages[stage] : "unknown",
+                        status, flcn, sensor_error, raw);
+}
+static unsigned int v100_power_limit_mw;
+module_param(v100_power_limit_mw, uint, 0644);
+MODULE_PARM_DESC(v100_power_limit_mw, "PG500 supervisory limit in mW (0=ROM rated)");
+u32 nv_rs_v100_power_limit_mw(void) { return READ_ONCE(v100_power_limit_mw); }
+
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
 {
     pr_info("nvidia_rs: GV100 HBM2 clock unlocked: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us)\n",

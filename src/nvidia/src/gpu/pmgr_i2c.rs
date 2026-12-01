@@ -12,6 +12,8 @@ use crate::gpu::registers::RegisterIo;
 
 pub const PMGR_I2C_BASE: u32 = 0x0000_d000;
 pub const PMGR_I2C_STRIDE: u32 = 0x20;
+const PRIV_LEVEL_MASK_BASE: u32 = 0x0000_d7a0;
+const WRITE_LEVEL0: u32 = 1 << 4;
 pub const PMGR_I2C_MAX_PORTS: u32 = 10;
 
 pub const OFF_CNTL: u32 = 0x00;
@@ -77,6 +79,7 @@ pub enum I2cError {
     IdentityMismatch,
     StaleConversion,
     InvalidSample,
+    PrivLocked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +221,63 @@ pub struct Ina3221Reading {
     pub total_mw: u32,
 }
 
+/// GV100 RM synchronous register read (_nv036748rm -> _nv013725rm).
+/// Falcon copies the response to this surface after completing the transaction.
+pub const PMU_I2C_READ_SURFACE: u32 = 0x1b8f0;
+pub const PMU_I2C_READ_SCRATCH: usize = 4;
+pub fn pg500_pmu_read_request(addr: u8, reg: u8) -> Option<[u8; 32]> {
+    if !matches!(addr, 0x40 | 0x41) || !matches!(reg, 0..=6 | 0x0f | 0xfe | 0xff) {
+        return None;
+    }
+    let mut rpc = [0u8; 32];
+    rpc[1] = 1;
+    rpc[2] = 1;
+    rpc[0x10] = addr << 1;
+    rpc[0x12] = 2;
+    // Dedicated port 2, timing selector 6 (0x01e00046), HW engine,
+    // one register byte and standard address, per _nv013723rm.
+    rpc[0x14..0x18].copy_from_slice(&0x2c2fu32.to_le_bytes());
+    rpc[0x18] = reg;
+    Some(rpc)
+}
+
+/// Synchronous unit-1 register read. The error tuple carries diagnostic stage,
+/// transport/completion status and the Falcon status (0xff when unavailable).
+#[inline(never)]
+pub fn read_pg500_pmu(
+    transport: &mut super::pmu_fbq::Transport,
+    io: &mut impl super::pmu_fbq::Io,
+    addr: u8,
+    reg: u8,
+) -> Result<u16, (u32, nv_rs_abi::NvStatus, u32)> {
+    use super::pmu_fbq;
+    use nv_rs_abi::NvStatus;
+    let mut rpc = pg500_pmu_read_request(addr, reg).ok_or((0, NvStatus::INVALID_ARGUMENT, 0xff))?;
+    let at = PMU_I2C_READ_SURFACE;
+    // Invalidate previous output before posting. The FBQ post flushes
+    // BAR2 before notifying the Falcon. DMA transfers are word aligned.
+    io.surface_write(at, &[0xff; 4]).map_err(|e| (1, e, 0xff))?;
+    rpc[4] = pmu_fbq::STATUS_PRESET;
+    let status = transport
+        .execute_with_scratch(io, pmu_fbq::Queue::Low, &mut rpc, PMU_I2C_READ_SCRATCH)
+        .map_err(|e| (2, e, 0xff))?;
+    if status != NvStatus::OK || rpc[5] != 0 {
+        let flcn = if rpc[4] == pmu_fbq::STATUS_PRESET {
+            0xff
+        } else {
+            u32::from(rpc[5])
+        };
+        return Err((3, status, flcn));
+    }
+    let mut out = [0; 2];
+    io.surface_read(at, &mut out).map_err(|e| (4, e, 0))?;
+    let word = u16::from_be_bytes(out);
+    if word == u16::MAX {
+        return Err((4, NvStatus::INVALID_ARGUMENT, 0));
+    }
+    Ok(word)
+}
+
 /// Compute the ROM's unity-weight TGP relation in mW from signed 40 µV and
 /// unsigned 8 mV codes and an 8.8 fixed-point resistance in milliohms.
 pub fn pg500_power(
@@ -263,12 +323,21 @@ pub fn pg500_power(
             let r = 1 + 2 * lane;
             let shunt_word = reg(r)?;
             let bus_word = reg(r + 1)?;
+            if !(8_000..=16_000).contains(&((u32::from(bus_word) >> 3) * 8)) || bus_word & 7 != 0 {
+                return Err((addr, r + 1, I2cError::InvalidSample));
+            }
+            if shunt_word & 7 != 0 {
+                return Err((addr, r, I2cError::InvalidSample));
+            }
             total += super::pmu_pmgr::ina_lane_mw(shunt_word, bus_word, shunt).ok_or((
                 addr,
                 r,
                 I2cError::InvalidSample,
             ))?;
         }
+    }
+    if total <= 0 || total > i64::from(board.limits_mw[2]) * 2 {
+        return Err((0, 0, I2cError::InvalidSample));
     }
     u32::try_from(total).map_err(|_| (0, 0, I2cError::InvalidSample))
 }
@@ -446,6 +515,15 @@ pub fn pg500_read_reg<R: RegisterIo>(
     use ProbeStage::*;
     let ovr = port_reg(port, OFF_OVERRIDE).ok_or((Validate, I2cError::InvalidPort))?;
     let ctrl = port_reg(port, OFF_CNTL).ok_or((Validate, I2cError::InvalidPort))?;
+    let mask = regs
+        .read32(PRIV_LEVEL_MASK_BASE + 4 * port)
+        .map_err(|_| (Validate, I2cError::BusError))?;
+    if is_bad_read(mask) {
+        return Err((Validate, I2cError::BusError));
+    }
+    if mask & WRITE_LEVEL0 == 0 {
+        return Err((Acquire, I2cError::PrivLocked));
+    }
     wait_idle(regs, ctrl, &mut delay).map_err(|e| (Idle, e))?;
     let saved = regs
         .read32(ovr)
@@ -477,6 +555,27 @@ pub fn pg500_read_reg<R: RegisterIo>(
         }
     }
     let mut pad = Pad { regs, saved };
+    // Release both lines and verify the output latches before sending START.
+    // Ignore the two input bits, which report external line levels.
+    let acquire = bb_set(&mut pad, ovr, true, true, &mut delay)
+        .and_then(|()| pad.read32(ovr).map_err(|_| I2cError::BusError))
+        .and_then(|v| {
+            if v & 7 == 7 {
+                Ok(())
+            } else {
+                Err(I2cError::PrivLocked)
+            }
+        });
+    if let Err(e) = acquire {
+        pad.regs
+            .write32(ovr, saved)
+            .map_err(|_| (Release, I2cError::BusError))?;
+        let after = pad.read32(ovr).map_err(|_| (Release, I2cError::BusError))?;
+        if (after ^ saved) & !OVERRIDE_IDLE_HIGH != 0 {
+            return Err((Release, I2cError::BusError));
+        }
+        return Err((Acquire, e));
+    }
     let result = (|| {
         bb_start(&mut pad, ovr, &mut delay).map_err(|e| (Start, e))?;
         bb_write_byte(&mut pad, ovr, addr << 1, &mut delay).map_err(|e| (AddressWrite, e))?;
@@ -608,6 +707,9 @@ mod tests {
         }
         impl RegisterIo for InaBus {
             fn read32(&mut self, at: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                if at == 0xd7a8 {
+                    return Ok(0xff);
+                }
                 if at == 0xd040 {
                     return Ok(0);
                 }
@@ -691,6 +793,7 @@ mod tests {
         impl RegisterIo for Port {
             fn read32(&mut self, at: u32) -> Result<u32, nv_rs_abi::NvStatus> {
                 match at {
+                    0xd7a8 => Ok(0xff),
                     0xd040 => Ok(0),
                     0xd054 => Ok(self.pad | OVERRIDE_IDLE_HIGH),
                     _ => panic!("wrong port"),
@@ -720,6 +823,52 @@ mod tests {
         );
         assert_eq!(bus.pad, 0x800 | OVERRIDE_IDLE_HIGH);
         assert!(bus.writes > 2);
+    }
+
+    #[test]
+    fn pg500_pmu_register_read_matches_rm_and_signed_firmware() {
+        let rpc = pg500_pmu_read_request(0x40, 6).unwrap();
+        assert_eq!(rpc[..16], [0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            rpc[16..],
+            [0x80, 0, 2, 0, 0x2f, 0x2c, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(pg500_pmu_read_request(0x41, 0xfe).unwrap()[16], 0x82);
+        assert!(pg500_pmu_read_request(0x42, 0xfe).is_none());
+        assert!(pg500_pmu_read_request(0x40, 0x12).is_none());
+    }
+
+    #[test]
+    fn pg500_rejects_locked_or_silently_dropped_pad_writes_before_start() {
+        struct LockedPort(u32, usize);
+        impl RegisterIo for LockedPort {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                Ok(match offset {
+                    0xd7a8 => self.0,
+                    0xd040 => 0,
+                    0xd054 => 0x33,
+                    _ => panic!("unexpected register"),
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                assert_eq!(offset, 0xd054);
+                assert_eq!(value, [0x37, 0x33][self.1]);
+                self.1 += 1;
+                Ok(())
+            }
+        }
+        for (mask, writes) in [(0xcf, 0), (0xff, 2)] {
+            let mut bus = LockedPort(mask, 0);
+            assert_eq!(
+                pg500_read_reg(&mut bus, 2, 0x40, 0xfe, |_| {}),
+                Err((ProbeStage::Acquire, I2cError::PrivLocked))
+            );
+            assert_eq!(bus.1, writes);
+        }
+        assert_eq!(
+            pg500_read_reg(&mut LockedPort(u32::MAX, 0), 2, 0x40, 0xfe, |_| {}),
+            Err((ProbeStage::Validate, I2cError::BusError))
+        );
     }
 
     #[test]

@@ -638,6 +638,23 @@ pub fn perf_clocks_throttle_reasons_counters(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// The R580 NVML client reads the active PMU reason mask at offset 0x4c
+/// of a081. a080 gives the supported mask, not the active mask.
+pub fn pg500_throttle_status(params: &mut [u8], reason: u32) -> NvStatus {
+    use crate::gpu::pg500_governor::{POWER, THERMAL};
+    if reason & !(POWER | THERMAL) != 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let status = perf_clocks_throttle_reasons_counters(params);
+    if status == status::OK {
+        let requested = get(params, 12) & 3;
+        put(params, 4, 3);
+        put(params, 12, requested);
+        put(params, 0x4c, reason & requested);
+    }
+    status
+}
+
 /// 0x2080a618 `_nv058593rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`, 8620 bytes):
 /// GV100-SXM2-32GB power policy info (Min=150W, Default=300W, Max=300W).
 #[inline(never)]

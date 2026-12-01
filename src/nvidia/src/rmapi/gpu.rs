@@ -5466,6 +5466,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::perf_get_perf_decrease_info_a014(params)
             }
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
+            CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS if gpu.pci_device_id == 0x1db4_10de => {
+                let Some((_, reason)) = self.engine.pg500_policy(entry.gpu_id) else {
+                    return status::NOT_SUPPORTED;
+                };
+                crate::rmapi::nvml_ctrl::pg500_throttle_status(params, reason)
+            }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(params)
             }
@@ -5500,6 +5506,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_PMGR_PWR_POLICY_GET_INFO => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info(gpu.power_limits_mw, params)
+            }
+            CMD_PMGR_PWR_POLICY_GET_CONTROL | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT
+            | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET if gpu.pci_device_id == 0x1db4_10de => {
+                let Some((cap, _)) = self.engine.pg500_policy(entry.gpu_id) else {
+                    return status::NOT_SUPPORTED;
+                };
+                let limits = [gpu.power_limits_mw[0], cap, gpu.power_limits_mw[2]];
+                match method.id {
+                    CMD_PMGR_PWR_POLICY_GET_CONTROL => crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control(limits, params),
+                    CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(limits, params),
+                    _ => crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get(limits, params),
+                }
             }
             CMD_PMGR_PWR_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control(gpu.power_limits_mw, params)
@@ -5915,6 +5933,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             // 0x2080a080 `_nv058498rm` [A]: NV2080_CTRL_CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS (52 bytes).
+            CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS if gpu.pci_device_id == 0x1db4_10de => {
+                let result = crate::rmapi::nvml_ctrl::perf_current_clocks_throttle_reasons(params);
+                if result == status::OK {
+                    // Supported software power and thermal reasons.
+                    for off in [4, 12, 16] { put(params, off, 3); }
+                }
+                result
+            }
             CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS => {
                 crate::rmapi::nvml_ctrl::perf_current_clocks_throttle_reasons(params)
             }

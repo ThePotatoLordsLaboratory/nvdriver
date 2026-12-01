@@ -720,11 +720,14 @@ pub(crate) unsafe fn update_live_telemetry(
     hw_power_mw: Option<u32>,
     hw_volt_uv: Option<u32>,
     limits_mw: Option<[u32; 3]>,
+    active_cap: u32,
+    reason: u32,
+    sample_stamp: u64,
 ) {
     extern "C" {
         fn nv_rs_rmapi_node_trylock() -> i32;
         fn nv_rs_rmapi_node_unlock();
-        fn nv_rs_hwmon_power_update(id: u32, power_mw: u32, cap_mw: u32);
+        fn nv_rs_hwmon_power_update(id: u32, power_mw: u32, cap_mw: u32, min: u32, max: u32, reason: u32, stamp: u64);
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
         fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
     }
@@ -738,7 +741,7 @@ pub(crate) unsafe fn update_live_telemetry(
     nv_rs_hwmon_power_update(
         gpu_id,
         hw_power_mw.unwrap_or(0),
-        limits_mw.map_or(0, |v| v[1]),
+        active_cap, limits_mw.map_or(0, |v| v[0]), limits_mw.map_or(0, |v| v[2]), reason, sample_stamp,
     );
     // An ioctl can wait for this runtime worker while holding the node lock.
     // Publish power first, then skip the optional facts refresh on contention.

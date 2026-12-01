@@ -142,6 +142,7 @@ pub mod pmu_surface_size;
 pub mod pmu_task_stack;
 pub mod pmu_unload;
 pub mod pg500_rom;
+pub mod pg500_governor;
 pub mod pmu_volt;
 pub mod pmu_wait;
 pub mod rc_recovery;

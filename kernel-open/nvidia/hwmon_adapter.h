@@ -21,7 +21,8 @@ void nv_rs_ecc_fault(u32 id, const struct nv_rs_ecc_fault *f, u64 sec, u64 ded,
 bool nv_rs_ecc_sysfs_fields(const struct nv_rs_ecc_sample *s, u32 index, u64 out[5]);
 void nv_rs_hwmon_ecc_update(u32 id, const struct nv_rs_ecc_sample *sample);
 bool nv_rs_hwmon_ecc_get(u32 id, struct nv_rs_ecc_sample *sample);
-void nv_rs_hwmon_power_update(u32 id, u32 power_mw, u32 cap_mw);
+void nv_rs_hwmon_power_update(u32 id, u32 power_mw, u32 cap_mw, u32 min_mw, u32 max_mw, u32 reason, u64 stamp);
+bool nv_rs_hwmon_policy_get(u32 id, u32 *cap, u32 *reason);
 u32 nv_rs_hwmon_power_get(u32 id);
 
 /* Register/unregister a standard Linux /sys/class/hwmon sensor node per GPU. */

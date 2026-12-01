@@ -208,6 +208,9 @@ pub trait Engine {
     fn volatile_fb_ecc(&self, _gpu: u32, _cmd: u32, _params: &mut [u8]) -> NvStatus {
         crate::rmapi::status::NOT_SUPPORTED
     }
+    fn pg500_policy(&self, _gpu: u32) -> Option<(u32, u32)> {
+        None
+    }
     fn pg500_power_mw(&self, _gpu: u32) -> u32 {
         0
     }
