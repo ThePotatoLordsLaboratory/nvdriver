@@ -48,15 +48,21 @@ Every poll invalidates the reply area before each RPC and requires synchronous s
 
 ### Supervisory limit
 
-`v100_power_limit_mw=0` selects the ROM rated limit. An explicit value is clamped between ROM minimum and maximum. The runtime checks measured TGP and core temperature before permitting boost and on each periodic tick. At 95% of cap or 75 °C it steps GPC down by eight NDIV after one second of pressure. At the cap it steps down immediately. HBM returns to its attachment baseline while throttling. Recovery advances by four NDIV per five seconds of headroom at or below 88% of cap and 71 °C, starting at the baseline when necessary. Missing power, missing core temperature, a tick gap over three seconds, or a temperature of 80 °C requests baseline clocks and inhibits HBM raises. ECC inhibition also applies.
+`v100_power_limit_mw=0` selects the ROM rated limit. An explicit value is clamped between ROM minimum and maximum. The runtime checks measured TGP and core temperature before permitting boost and on each periodic tick. At 95% of cap or 75 °C it steps GPC down by eight NDIV after one second of pressure. At the cap it steps down immediately. Recovery advances by four NDIV per five seconds of headroom at or below 88% of cap and 71 °C, starting at the baseline when necessary. Missing core temperature, a tick gap over three seconds, or a temperature of 80 °C requests baseline clocks and inhibits HBM raises. ECC inhibition also applies.
 
-This is a host supervisory limit. Load transients between samples and power at baseline clocks can exceed it. No autonomous Falcon PWR_POLICY has been loaded. The supervisor permits a voltage probe or raise only with a clear reason and healthy sensors. When it reports a reason it reduces GPC to NDIV 172 or below, verifies the clock transition and then returns the rail to the saved boot duty. With a clear reason a raised rail stays up at low clocks.
+One missed power sample does not drop the clocks. The supervisor keeps the last good reading for 2.5 s and judges that tick on it. Such a bridged tick can lower the ceiling. It never raises the ceiling, never follows a raised clock request, never clears a reason and never permits a rail raise. Power missing for longer than 2.5 s is a lost sensor and requests baseline clocks.
+
+Any change of the reason to power is a trip and starts a hold. The reason stays at power and the rail stays at boot until the hold has run out and the highest power seen during it was at most 70% of the cap. The hold is 30 s after the first trip and doubles with each further trip up to 900 s. A hold that runs out without that headroom starts another of the same length. Trips are forgotten after 120 s with a clear reason. Without the hold, a load with peaks between the two thresholds raised and lowered the rail about every 13 s, because the power measured at the lowered clocks says nothing about the power at the raised ones.
+
+An explicit HBM request stays applied under a power reason. It returns to the attachment baseline under a thermal reason, a lost sensor or a pending restore.
+
+This is a host supervisory limit. Load transients between samples and power at baseline clocks can exceed it. No autonomous Falcon PWR_POLICY has been loaded. The supervisor permits a voltage probe or raise only with a clear reason, healthy sensors and a power sample taken on that tick. When it reports a reason it reduces GPC to NDIV 172 or below, verifies the clock transition and then returns the rail to the saved boot duty. With a clear reason a raised rail stays up at low clocks.
 
 | Interface | PG500 value |
 | --- | --- |
 | `power1_average` / RM `0x2080a613` channel 0 | Total board power, µW / mW |
 | `power1_cap_min`, `power1_cap`, `power1_cap_max` | Minimum, active supervisory limit, maximum in µW |
-| `power_throttle_reason` | 0 clear, 1 power, 2 thermal, 4 missing or unverifiable state |
+| `power_throttle_reason` | 0 clear, 1 power (also for the whole hold after a power trip), 2 thermal, 4 missing or unverifiable state |
 | RM `0x2080a618` / `0x2080a61a` | Policy information including ROM rating / active limit in mW |
 | RM `0x2080a080` / `0x2080a081` | Supported power and thermal reasons / current requested reason mask. The NVML client reads the latter at offset 0x4c. Sensor loss has no verified NVML reason and yields unsupported status. Historical-duration counters are unqualified. |
 
@@ -68,15 +74,40 @@ The ROM identifies sites 11–14 (type 0x70), combined device 15 (0x71) and chan
 
 1. Record the module and firmware digests, confirm the PG500 board and start at zero voltage and clock requests. Capture stock idle and load power, temperatures and ECC for comparison.
 2. At idle, record timestamped hwmon and NVML power in corresponding units for ten consecutive ticks. Both must be live, plausible and track one another. Check the 100/250/250 W limits and unavailable HBM temperature. On a mock or failed read, require unavailable power and baseline clocks. Preserve the first diagnostic and stop load qualification on a missing reading.
-3. Under a bounded exact-output workload, compare the power trend to stock. With boot voltage, request GPC 172 and HBM 74. Lower the requested cap to 100000 mW and observe the active cap, measured clocks, HBM restoration and throttle reason as measured power crosses the working threshold. Record peaks and dwell times. Restore the rated cap and verify gradual recovery only after headroom returns. Confirm output and ECC throughout.
+3. Under a bounded exact-output workload, compare the power trend to stock. With boot voltage, request GPC 172 and HBM 74. Lower the requested cap to 100000 mW and observe the active cap, measured clocks, the unchanged HBM request and the throttle reason as measured power crosses the working threshold. Record peaks and dwell times. Restore the rated cap and verify gradual recovery only after headroom returns and the hold has run out. Confirm output and ECC throughout.
 4. Return both clock requests to zero, close clients and unload. Verify baseline clocks, GR result `4752001a 00000000`, PMU detach and subsequent stock initialization. A missing result, sensor error or new ECC fault leaves the corresponding hardware check open.
 
 ### Milestone 4 isolated GPU0 warm-cycle checklist
 
 1. Record source, module, firmware, kernel and board identities. Use only the isolated PG500 under test. Save timestamped serial logs from first open through unload. Establish the zero/zero/zero HBM/GPC/voltage baseline, including the four request registers, both LDIVs, VID0 pair, power, core temperature and ECC. On the characterized board expect period 160, duty 67 and 719 mV. Request GPC 184 with voltage zero, then with an out-of-range 910,000 µV request. Require GPC at or below 172 and the boot duty in both cases. Return requests to zero and verify the baseline detach.
 2. Warm attach with defaults and GPC zero. First set voltage to the boot value read from hwmon (718,750 on the characterized board). Require the clock acknowledgement, LOAD and GET status zero, a status line with `valid=1`, `cur_uv` at boot and `voltMaxuV=0xffffffff`, no `VOLT SET issuing` line and an unchanged duty. Stop here if the ceiling reads anything below 825,000. Then set voltage to 725,000 with GPC still zero and require one SET, duty 68 and all four clocks unchanged. Return voltage to zero and require duty 67. Then set voltage to 775,000 while GPC is zero, wait for duty 76, and only then request GPC 183. Require at least three ticks between the last SET and the high-clock latch. Capture the clock acknowledgement, each `VOLT SET issuing` line with its completion line, and the measured PWM before the high-clock latch. Expect duty 76 and 775 mV at the sustained bin. Set GPC 172, confirm all four low-clock latches before the first downward SET, and confirm return to boot duty. Repeat with 781,250 µV and GPC 184. On this board the exact nominal upward duty sequence from 67 is 71, 75, 77. Expect GPC/XBAR/SYS/NVD NDIV 184/175/171/165 and both LDIVs `0x87100202`. Set GPC zero and check restoration of the original registers followed by the nominal downward sequence 73, 69, 67. Record any one-count deviations and apply the measured voltage threshold for each bin.
-3. During a verified high-clock interval, run a time-bounded 8192³ FP16 GEMM with exact output verification. Sample clocks, hwmon voltage, hwmon/NVML power, core temperature, throttle reason and ECC with timestamps. At 100,000 mW require active power throttling, HBM restoration if explicitly raised, and low-clock verification before a downward SET. Return the cap to zero (rated 250 W) and verify the five-second recovery dwell. Require exact workload output and zero new ECC faults.
+3. During a verified high-clock interval, run a time-bounded 8192³ FP16 GEMM with exact output verification. Sample clocks, hwmon voltage, hwmon/NVML power, core temperature, throttle reason and ECC with timestamps. At 100,000 mW require active power throttling, an unchanged HBM request, and low-clock verification before a downward SET. Return the cap to zero (rated 250 W) and verify the five-second recovery dwell and the hold before the rail is raised again. Require exact workload output and zero new ECC faults.
 4. Complete at least three consecutive warm attach/scale/restore/detach cycles with VOLT loaded and no intervening reset. Include live requests, boot parameters `v100_p0_volt_uv=781250 v100_p0_gpc_ndiv=184`, and teardown with those high requests still active. Also exercise a live voltage request of zero while GPC still requests 184. For **each** detach require final period and boot duty, `rail_restored=1`, `unload_st=0 detached=1 reset=0 fallback=0`, PMU note `504d0072 00000003` and GR result `4752001a 00000000`. Retain the next first-open evidence for each warm attachment. Stop at the first timeout, missing acknowledgement, failed restore or fallback. Stock rebind and first-open verification follow successful clean teardown under the hardware procedure.
+
+### One-hour load soak on the isolated GPU0, 2026-12-02
+
+Source commit 2b3285a with boot parameters `v100_p0_volt_uv=781250 v100_p0_gpc_ndiv=184` and the rated 250 W limit. The load was a llama.cpp server built for sm_70 with a 27B GGUF model, all layers on the card, answering JSON-schema requests one at a time (about 2,200 prompt tokens and 350 answer tokens each). A monitor read the hwmon attributes every ten seconds and power and BAR0 once a second, and ended the run at the first DRAM error of either kind.
+
+| | HBM 877.5 MHz (no HBM request) | HBM 999.0 MHz (NDIV 74) |
+| --- | --- | --- |
+| Window | 3,600 s, complete | Ended by the monitor at 504 s |
+| Requests | 425, none failed | 62, none failed |
+| DRAM ECC | 0 corrected, 0 uncorrected | 1 corrected at about 494 s: FBPA 6 subpartition 0, status 0x2, 47 °C core |
+| GPC | 1,290 MHz except the first 3 s | 1,290 MHz except the first 4 s |
+| Board power | Median 133 W, 99th percentile 226 W, one second at 272 W | Median 136 W, 99th percentile 231 W, one second at 277 W |
+| Core temperature | 33–48 °C | 33–48 °C |
+| Median decode / prompt speed | 79.8 / 618 tokens/s | 82.7 / 624 tokens/s |
+| Power sensor errors / kernel fault lines | 0 / 0 | 0 / 0 |
+
+In both runs the first request drew more than the limit for one sample. The supervisor lowered GPC from 1,380 to 1,290 MHz, returned the rail to boot in three SETs within 8 ms, and kept the reason at power for the rest of the run: request peaks near 225 W never left 70% headroom, so every hold was followed by another. The raised rail therefore served the idle minutes of the model load and the first seconds of the window. Decode speed was the same in the first and the last ten minutes of the hour (79.6 tokens/s). Before the hold existed, the same load raised and lowered the rail about every 13 s, and a raise could meet a missed INA3221 conversion and fall back to 555 MHz for minutes.
+
+On the 60 requests that both runs answered from the same prompt, 999.0 MHz gave 2.8% more decode tokens per second (95% interval 1.4% to 4.1%) and 2.0% more prompt tokens per second (1.8% to 2.3%).
+
+At 999.0 MHz the ECC guard restored 877.5 MHz in the tick that saw the corrected error. FBPA 6 subpartition 0 is where this card reported uncorrected errors at 1,107 MHz on 2026-12-01. Under the stock 580.173.02 driver the same card had held 999 MHz for 5,966 s of GEMM and pattern load at up to 63 °C core with no ECC event. This driver therefore appears to leave the memory less margin than the stock driver does. The cause is not known. Until it is, an HBM request above stock on this board is unqualified under load.
+
+Both runs ended with `unload_st=0x0 detached=1 reset=0 fallback=0 rail_restored=1`, and the stock driver bound afterwards with volatile and aggregate ECC counts of zero.
+
+Two earlier attempts stopped on a stale reading. `gpc_clock_mhz`, `mem_clock_mhz` and `temp1_input` are cached, and their refresh is skipped while the RM API node lock is busy. They lagged BAR0 by up to 15 s. The soak therefore read GPC NDIV at `0x132a58`, the thermal sensor at `0x20400` and the PWM pair directly. A safety monitor must not depend on those three attributes alone.
 
 ### Serial log of the GPU0 VFIO run
 
