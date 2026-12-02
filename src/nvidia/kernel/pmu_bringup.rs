@@ -2605,12 +2605,18 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 let mut init_stamp = crate::clock::LinuxClock.monotonic_ns();
                                 let mut init_power_mw = sample_power(io.registers, true);
                                 let mut init_cap = limit();
-                                let (mut allowed_gpc, mut allow_hbm) = supervise(&mut governor, io.registers, req_gpc, init_cap, init_power_mw);
+                                // `gov_clear`: the supervisor is clear (no pressure, live sensors).
+                                // It gates the rail and a clock above 172. The HBM request has
+                                // its own rule, `Governor::hbm_ok`.
+                                let (mut allowed_gpc, mut gov_clear) = supervise(&mut governor, io.registers, req_gpc, init_cap, init_power_mw);
                                 if let Some(b) = board.as_ref() {
                                     // A rail request is served with the clocks at boot. It does
                                     // not need, and never accompanies, a clock above 172.
                                     let low_clocks = pg500_boot_dividers(io.registers).is_some();
-                                    let supervised = allow_hbm
+                                    // A raise needs a fresh power sample: the governor bridges
+                                    // one missed sample, which keeps a raised rail up but must
+                                    // not start a raise.
+                                    let supervised = gov_clear && init_power_mw.is_some()
                                         && unsafe { nv_rs_pci_ecc_guard(io.registers.pci_token()) } == 0;
                                     if field!(io, rail).serve_now(b, override_uv, low_clocks, supervised) {
                                         runtime_ecc_sweep(io.registers, ecc, &mut hbm, &mut live_mclk_khz);
@@ -2631,11 +2637,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
 
                                 // Voltage setup can wait on several RPCs. Do not act on the
                                 // pre-setup sample after those waits.
-                                if pg500 && allow_hbm && override_uv != 0 {
+                                if pg500 && gov_clear && override_uv != 0 {
                                     init_stamp = crate::clock::LinuxClock.monotonic_ns();
                                     init_power_mw = sample_power(io.registers, true);
                                     init_cap = limit();
-                                    (allowed_gpc, allow_hbm) = supervise(
+                                    (allowed_gpc, gov_clear) = supervise(
                                         &mut governor, io.registers, req_gpc, init_cap, init_power_mw,
                                     );
                                 }
@@ -2646,7 +2652,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 let target_gpc = if pg500 {
                                     let current_req = unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16;
                                     let voltage_matches = override_uv == unsafe { nv_rs_v100_p0_volt_uv() };
-                                    allowed_gpc.min(current_req).min(if allow_hbm && voltage_matches {
+                                    allowed_gpc.min(current_req).min(if gov_clear && voltage_matches {
                                         gpc_ceiling
                                     } else { 172 })
                                 } else {
@@ -2681,7 +2687,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 });
                                 if restore_pending {
                                     governor.reason = nv_rs_core::gpu::pg500_governor::SENSOR;
-                                    allow_hbm = false;
+                                    gov_clear = false;
                                 }
                                 if let Some(b) = board.as_ref() {
                                     // A rail raised for the current request stays up at low
@@ -2689,12 +2695,14 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     let low_clocks = !restore_pending
                                         && (target_gpc <= 172 || p0_restore.is_none())
                                         && pg500_boot_dividers(io.registers).is_some();
-                                    if field!(io, rail).lower_now(override_uv, low_clocks, allow_hbm) {
+                                    if field!(io, rail).lower_now(override_uv, low_clocks, gov_clear) {
                                         pg500_change_rail(&mut io, b, 0);
                                     }
                                 }
                                 let mut applied_gpc_ndiv = if p0_restore.is_some() { target_gpc } else { 0 };
-                                let mut last_hbm_request = if allow_hbm { unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8 } else { 0 };
+                                // The HBM request follows the governor's own HBM rule: power
+                                // pressure sheds the core clock and the rail, not the memory clock.
+                                let mut last_hbm_request = if governor.hbm_ok() && !restore_pending { unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8 } else { 0 };
                                 let request_hbm = |hbm: &mut HbmSession, regs: &mut LockedGpuRegisters, target: u8, mclk: &mut u32| {
                                     match hbm.request(regs, target, |us| unsafe { nv_rs_os_busy_us(us) }) {
                                         HbmUnlockStatus::Unlocked { from, to, lock_us } => {
@@ -2769,7 +2777,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     } else {
                                         new_req_gpc.min(legacy_ceiling)
                                     };
-                                    let (mut new_gpc, mut allow_hbm) = supervise(&mut governor, regs, requested, cap, hw_power_mw);
+                                    let (mut new_gpc, mut gov_clear) = supervise(&mut governor, regs, requested, cap, hw_power_mw);
                                     if let Some(b) = board.as_ref() {
                                         let mut tick_io = PmuIo { registers: regs, parts: unsafe { &mut *parts_ptr } };
                                         let rail = field!(tick_io, rail);
@@ -2780,24 +2788,25 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         rail.settle(
                                             b,
                                             Pwm::read(tick_io.registers, b),
-                                            allow_hbm && hw_power_mw.is_some()
+                                            gov_clear && hw_power_mw.is_some()
                                                 && transport.is_ready() && !transport.has_failed(),
                                         );
                                         let safe_clocks = applied_gpc_ndiv <= 172 && !restore_pending
                                             && pg500_boot_dividers(tick_io.registers).is_some();
-                                        let supervised = allow_hbm && !hbm.inhibited() && ecc.sample.valid;
-                                        if rail.serve_now(b, requested_uv, safe_clocks, supervised) {
+                                        let supervised = gov_clear && !hbm.inhibited() && ecc.sample.valid;
+                                        // As at init: no raise on a bridged power sample.
+                                        if rail.serve_now(b, requested_uv, safe_clocks, supervised && hw_power_mw.is_some()) {
                                             pg500_change_rail(&mut tick_io, b, requested_uv);
                                             stamp = crate::clock::LinuxClock.monotonic_ns();
                                             hw_power_mw = sample_power(tick_io.registers, false);
                                             cap = limit();
-                                            (new_gpc, allow_hbm) = supervise(&mut governor, tick_io.registers, requested, cap, hw_power_mw);
+                                            (new_gpc, gov_clear) = supervise(&mut governor, tick_io.registers, requested, cap, hw_power_mw);
                                         }
                                         let current_uv = unsafe { nv_rs_v100_p0_volt_uv() };
                                         new_gpc = new_gpc.min(unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16);
                                         let ceiling = field!(tick_io, rail).ceiling(b, Pwm::read(tick_io.registers, b), current_uv);
                                         // Pressure may step down a running clock. It cannot authorize a raise.
-                                        if !allow_hbm && new_gpc > applied_gpc_ndiv && new_gpc > 172 {
+                                        if !gov_clear && new_gpc > applied_gpc_ndiv && new_gpc > 172 {
                                             new_gpc = applied_gpc_ndiv.max(172);
                                         }
                                         new_gpc = new_gpc.min(if hbm.inhibited() || !ecc.sample.valid { 172 } else { ceiling });
@@ -2855,7 +2864,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         let mut tick_io = PmuIo { registers: regs, parts: unsafe { &mut *parts_ptr } };
                                         let low_clocks = new_gpc <= 172 && applied_gpc_ndiv == new_gpc && !restore_pending
                                             && pg500_boot_dividers(tick_io.registers).is_some();
-                                        if field!(tick_io, rail).lower_now(unsafe { nv_rs_v100_p0_volt_uv() }, low_clocks, allow_hbm) {
+                                        if field!(tick_io, rail).lower_now(unsafe { nv_rs_v100_p0_volt_uv() }, low_clocks, gov_clear) {
                                             pg500_change_rail(&mut tick_io, b, 0);
                                         }
                                     }
@@ -2863,7 +2872,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         governor.reason = nv_rs_core::gpu::pg500_governor::SENSOR;
                                     }
                                     let new_hbm =
-                                        if allow_hbm && !restore_pending { unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8 } else { 0 };
+                                        if governor.hbm_ok() && !restore_pending { unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8 } else { 0 };
                                     if new_hbm != last_hbm_request {
                                         last_hbm_request = new_hbm;
                                         if new_hbm == 0 || (ecc.sample.valid && !hbm.inhibited()) {
